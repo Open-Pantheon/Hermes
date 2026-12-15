@@ -6,6 +6,9 @@
 # (including Hermes' own Gamescope build), and streaming the login screen
 # before anyone has logged in. Nothing optional is installed without asking.
 #
+# On SteamOS, whose system image is read-only, it installs a portable Hermes
+# in /opt/hermes instead of using pacman (see "SteamOS: a portable install").
+#
 # Run it as the user Hermes will stream for, not as root; it asks sudo for the
 # steps that need it:
 #
@@ -13,6 +16,9 @@
 #
 # or, from a checkout, `scripts/install.sh --help` for the options.
 set -euo pipefail
+
+# Login shells set USER; `su -c`, containers and some service managers do not.
+USER="${USER:-$(id -un)}"
 
 HERMES_REPO="Open-Pantheon/Hermes"
 KMS_REPO="Open-Pantheon/Hermes-KMS"
@@ -148,19 +154,33 @@ EOF
 
 distro=""
 distro_version=""
+os_release_file=/etc/os-release
+steamos_offload=/home/.steamos/offload
 
 detect_distro() {
-  [ -r /etc/os-release ] || die "cannot read /etc/os-release; this installer supports Arch, CachyOS, Ubuntu and Fedora."
-  # shellcheck disable=SC1091
-  . /etc/os-release
+  [ -r "$os_release_file" ] || die "cannot read ${os_release_file}; this installer supports Arch, CachyOS, SteamOS, Ubuntu and Fedora."
+  # shellcheck disable=SC1090
+  . "$os_release_file"
   local ids=" ${ID:-} ${ID_LIKE:-} "
   distro_version=${VERSION_ID:-}
   case "$ids" in
-    *" arch "* | *" cachyos "*) distro=arch ;;
+    *" arch "* | *" cachyos "* | *" steamos "*) distro=arch ;;
     *" fedora "*) distro=fedora ;;
     *" ubuntu "*) distro=ubuntu ;;
-    *) die "${PRETTY_NAME:-this distribution} is not supported here. Hermes packages exist for Arch/CachyOS, Ubuntu 24.04/26.04 and Fedora 43/44/45; see https://github.com/${HERMES_REPO}#installing." ;;
+    *) die "${PRETTY_NAME:-this distribution} is not supported here. Hermes packages exist for Arch/CachyOS, Ubuntu 24.04/26.04 and Fedora 43/44/45, and SteamOS gets a portable install; see https://github.com/${HERMES_REPO}#installing." ;;
   esac
+  # SteamOS says it is like Arch, but pacman cannot install into its image:
+  # /usr is read-only and every update replaces it. It gets a portable install
+  # instead, and so does a derivative that keeps SteamOS' layout and a
+  # read-only /usr. Every other Arch system keeps pacman, as before, even one
+  # whose /usr is mounted read-only and remounted by a pacman hook.
+  if [ "$distro" = arch ]; then
+    if [ "${ID:-}" = steamos ]; then
+      distro=steamos
+    elif { [[ "$ids" == *" steamos "* ]] || [ -d "$steamos_offload" ]; } && usr_read_only; then
+      distro=steamos
+    fi
+  fi
   # Derivatives report their own VERSION_ID; the packages follow the base.
   if [ "$distro" = ubuntu ] && [ "${ID:-}" != ubuntu ] && [ -n "${UBUNTU_CODENAME:-}" ]; then
     case "$UBUNTU_CODENAME" in
@@ -514,11 +534,14 @@ installed_package_version() {
       dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null ;;
     fedora) command -v rpm >/dev/null 2>&1 || return 1
       rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null ;;
+    # Only Hermes itself is installed on SteamOS.
+    steamos) [ "$pkg" = hermes-steamos ] || return 1
+      steamos_installed_version ;;
   esac
 }
 
 hermes_package_name() {
-  case "$distro" in arch) echo hermes-streaming ;; *) echo hermes ;; esac
+  case "$distro" in arch) echo hermes-streaming ;; steamos) echo hermes-steamos ;; *) echo hermes ;; esac
 }
 
 # Release asset patterns. The version must start with a digit: the Arch
@@ -527,6 +550,7 @@ hermes_package_name() {
 hermes_package_pattern() {
   case "$distro" in
     arch) echo '/hermes-streaming-[0-9][^/]*-x86_64[.]pkg[.]tar[.]zst$' ;;
+    steamos) echo '/hermes-steamos-[0-9][^/]*-x86_64[.]tar[.]zst$' ;;
     ubuntu) echo "/hermes_[0-9][^/]*_ubuntu${distro_version//./[.]}_amd64[.]deb$" ;;
     fedora) echo "/hermes-[0-9][^/]*[.]fc${distro_version}[.]x86_64[.]rpm$" ;;
   esac
@@ -577,6 +601,9 @@ hermes_asset_version() {
     arch) [[ "$name" == hermes-streaming-[0-9]*-x86_64.pkg.tar.zst ]] || return 1
       name=${name#hermes-streaming-}
       echo "${name%-x86_64.pkg.tar.zst}" ;;
+    steamos) [[ "$name" == hermes-steamos-[0-9]*-x86_64.tar.zst ]] || return 1
+      name=${name#hermes-steamos-}
+      echo "${name%-x86_64.tar.zst}" ;;
     ubuntu) [[ "$name" == hermes_[0-9]*_ubuntu${distro_version}_amd64.deb ]] || return 1
       name=${name#hermes_}
       echo "${name%_ubuntu${distro_version}_amd64.deb}" ;;
@@ -592,7 +619,7 @@ candidate_relation() {
   if [ "$installed" = "$candidate" ]; then echo same
   elif [ "$distro" = ubuntu ] && command -v dpkg >/dev/null 2>&1; then
     if dpkg --compare-versions "$candidate" gt "$installed"; then echo newer; else echo older; fi
-  elif [ "$distro" = arch ] && command -v vercmp >/dev/null 2>&1; then
+  elif { [ "$distro" = arch ] || [ "$distro" = steamos ]; } && command -v vercmp >/dev/null 2>&1; then
     result=$(vercmp "$candidate" "$installed")
     if [ "$result" -gt 0 ]; then echo newer
     elif [ "$result" -lt 0 ]; then echo older
@@ -896,6 +923,238 @@ install_kms_from_source() {
 }
 
 # ---------------------------------------------------------------------------
+# SteamOS: a portable install
+#
+# SteamOS keeps /usr read-only and replaces it on every update, together with
+# every change in /etc that is not on its keep list. Hermes' releases carry a
+# build for it, hermes-steamos-VERSION-x86_64.tar.zst, made on the oldest
+# SteamOS it supports with that SteamOS' own libraries, Qt included (see
+# packaging/steamos). It is unpacked into STEAMOS_PREFIX:
+#  - /opt is a bind mount of /home/.steamos/offload/opt, which updates keep.
+#  - The tree is root's: hermes runs with file capabilities, so nothing it
+#    loads may be writable by the account that runs it.
+#  - The few libraries SteamOS lacks are in its lib/, which the executables'
+#    RUNPATH names; everything else is SteamOS' own.
+
+STEAMOS_PREFIX=/opt/hermes
+STEAMOS_CAPABILITIES=cap_sys_admin,cap_mknod,cap_sys_chroot+p
+STEAMOS_LOADER=/usr/lib/ld-linux-x86-64.so.2
+
+steamos_stage=""
+
+is_elf() {
+  [ -f "$1" ] && [ "$(head -c 4 -- "$1")" = "$(printf '\177ELF')" ]
+}
+
+# Whether $1, in the stage, resolves every library, version and symbol it
+# needs on this SteamOS; prints what does not.
+steamos_check_executable() {
+  local out
+  out=$(LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes \
+    "$STEAMOS_LOADER" --library-path "${steamos_stage}/lib/hermes:${steamos_stage}/lib" "$1" 2>&1) || true
+  ! grep -E 'not found|undefined symbol|error while loading|cannot open' <<<"$out"
+}
+
+steamos_check_executables() {
+  local file problems
+  for file in "${steamos_stage}"/bin/*; do
+    is_elf "$file" || continue
+    problems=$(steamos_check_executable "$file") && continue
+    case "${file##*/}" in
+      hermes)
+        printf '%s\n' "$problems" | head -n 20 >&2
+        die "Hermes cannot load on this SteamOS; nothing was installed."
+        ;;
+      *)
+        # Hermes runs without its tools.
+        warn "${file##*/} cannot load on this SteamOS and is left out:"
+        printf '%s\n' "$problems" | head -n 5 | while IFS= read -r line; do warn "  ${line}"; done
+        notes+=("${file##*/} was left out: it cannot load on this SteamOS.")
+        rm -f -- "$file"
+        ;;
+    esac
+  done
+}
+
+# The SteamOS the build was made on is the oldest it runs on: its libraries
+# keep working in later releases, not in earlier ones.
+steamos_check_release() {
+  local minimum id version
+  minimum=$(sed -n 's/^steamos_minimum=//p' "${steamos_stage}/share/hermes-portable/build" 2>/dev/null)
+  [ -n "$minimum" ] || die "$1 does not say which SteamOS it was built for; nothing was installed."
+  # shellcheck disable=SC1090
+  id=$(. "$os_release_file" && echo "${ID:-}")
+  # shellcheck disable=SC1090
+  version=$(. "$os_release_file" && echo "${VERSION_ID:-}")
+  # A derivative numbers its own releases.
+  [ "$id" = steamos ] && [ -n "$version" ] || return 0
+  if [ "$(printf '%s\n%s\n' "$minimum" "$version" | sort -V | head -n 1)" != "$minimum" ]; then
+    die "this Hermes needs SteamOS ${minimum} or later, and this is SteamOS ${version}. Update SteamOS, then run the installer again."
+  fi
+}
+
+# Replace STEAMOS_PREFIX with the stage in one rename, so a failed step
+# leaves the previous install as it was. A running Hermes keeps its files.
+steamos_install_tree() {
+  local new="${STEAMOS_PREFIX}.new" old="${STEAMOS_PREFIX}.old"
+  as_root rm -rf -- "$new" "$old"
+  as_root cp -a -- "$steamos_stage" "$new"
+  as_root chown -R root:root -- "$new"
+  as_root chmod -R u+rwX,go+rX,go-w -- "$new"
+  # After chown, which clears file capabilities.
+  as_root setcap "$STEAMOS_CAPABILITIES" "${new}/bin/hermes"
+  if [ -e "$STEAMOS_PREFIX" ]; then
+    as_root mv -- "$STEAMOS_PREFIX" "$old"
+  fi
+  as_root mv -- "$new" "$STEAMOS_PREFIX"
+  as_root rm -rf -- "$old"
+}
+
+# Virtual input: the udev rule for /dev/uinput and /dev/uhid and loading
+# uhid at boot. SteamOS drops /etc changes on update unless they are on its
+# keep list, so the list gets them too.
+steamos_install_system_files() {
+  local keep="${workdir}/atomic-update-hermes.conf"
+  printf '%s\n' '# Hermes (installed by scripts/install.sh)' \
+    /etc/udev/rules.d/60-hermes.rules /etc/modules-load.d/hermes.conf >"$keep"
+  as_root install -D -m 0644 "${STEAMOS_PREFIX}/lib/udev/rules.d/60-hermes.rules" /etc/udev/rules.d/60-hermes.rules
+  as_root install -D -m 0644 "${STEAMOS_PREFIX}/lib/modules-load.d/60-hermes.conf" /etc/modules-load.d/hermes.conf
+  as_root install -D -m 0644 "$keep" /etc/atomic-update.conf.d/hermes.conf
+  as_root modprobe uinput || true
+  as_root modprobe uhid || true
+  as_root udevadm control --reload-rules || true
+  as_root udevadm trigger --property-match=DEVNAME=/dev/uinput || true
+  as_root udevadm trigger --property-match=DEVNAME=/dev/uhid || true
+}
+
+# The user service and the menu entries, in the home directory, which SteamOS
+# updates leave alone.
+steamos_install_user_files() {
+  local units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  local data="${XDG_DATA_HOME:-$HOME/.local/share}" file name tool link
+  local apps="${data}/applications"
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Would write ${units}/hermes.service and the Hermes entries in ${apps}."
+    return 0
+  fi
+  mkdir -p "$units" "$apps" "${data}/icons"
+  # The packaged unit names hermes and its helpers in /usr/bin; Hermes finds
+  # hermes-gamescope-launch on PATH.
+  sed -e "s#^ExecStart=hermes\$#ExecStart=${STEAMOS_PREFIX}/bin/hermes#" \
+    -e "s#/usr/bin/hermes#${STEAMOS_PREFIX}/bin/hermes#g" \
+    -e "/^\[Service\]\$/a Environment=PATH=${STEAMOS_PREFIX}/bin:/usr/local/bin:/usr/bin" \
+    "${STEAMOS_PREFIX}/lib/systemd/user/hermes.service" >"${units}/hermes.service"
+  ok "Wrote ${units}/hermes.service."
+  # A Hermes installed with pacman before (SteamOS with its read-only mode
+  # off) was enabled by links to /usr/lib/systemd/user/hermes.service, which
+  # the next SteamOS update deletes, and systemctl will not enable this unit
+  # over them. Point them here instead: the service stays enabled.
+  for link in "$units"/*.wants/hermes.service; do
+    [ -L "$link" ] || continue
+    if [ "$(readlink -- "$link")" != "${units}/hermes.service" ]; then
+      ln -sfn -- "${units}/hermes.service" "$link"
+      info "Pointed ${link} at ${units}/hermes.service."
+    fi
+  done
+  for file in "${STEAMOS_PREFIX}"/share/applications/*.desktop; do
+    name=${file##*/}
+    case "$name" in
+      *.GameMode.desktop) tool=hermes-gamemode ;;
+      *) tool=hermes ;;
+    esac
+    if [ ! -x "${STEAMOS_PREFIX}/bin/${tool}" ]; then
+      rm -f -- "${apps}/${name}"
+      continue
+    fi
+    sed -e "s#/usr/share/applications/#${apps}/#g" \
+      -e "s#/usr/bin/hermes#${STEAMOS_PREFIX}/bin/hermes#g" \
+      -e "s#^Exec=hermes\$#Exec=${STEAMOS_PREFIX}/bin/hermes#" \
+      "$file" >"${apps}/${name}"
+  done
+  cp -R "${STEAMOS_PREFIX}/share/icons/." "${data}/icons/"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$apps" >/dev/null 2>&1 || true
+  fi
+  ok "Added Hermes to the application menu (${apps})."
+}
+
+steamos_installed_version() {
+  local manifest="${STEAMOS_PREFIX}/share/hermes-portable/manifest"
+  [ -f "$manifest" ] || return 1
+  awk -F = '$1 == "version" { print $2 }' "$manifest"
+}
+
+# Install the SteamOS build $1 (Hermes $2) in STEAMOS_PREFIX.
+steamos_install() {
+  local file=$1 version=$2 digest name
+  name=$(basename "$file")
+  step "Portable Hermes for SteamOS"
+  explain <<EOF
+SteamOS keeps /usr read-only and replaces it on update, so Hermes goes into
+${STEAMOS_PREFIX}, which updates keep. This build is made for SteamOS and uses
+its own libraries, Qt included.
+EOF
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Would unpack ${name} into ${STEAMOS_PREFIX}."
+    steamos_install_system_files
+    steamos_install_user_files
+    return 0
+  fi
+  digest=$(sha256sum "$file")
+  digest=${digest%% *}
+  steamos_stage="${workdir}/portable"
+  rm -rf -- "$steamos_stage"
+  mkdir -p "$steamos_stage"
+  bsdtar -xf "$file" -C "$steamos_stage" || die "could not unpack ${name}."
+  [ -x "${steamos_stage}/bin/hermes" ] || die "${name} has no bin/hermes."
+  steamos_check_release "$name"
+  steamos_check_executables
+  {
+    printf 'version=%s\n' "$version"
+    printf 'channel=%s\n' "$CHANNEL"
+    printf 'asset=%s\n' "$name"
+    printf 'sha256=%s\n' "$digest"
+  } >"${steamos_stage}/share/hermes-portable/manifest"
+  steamos_install_tree
+  steamos_install_system_files
+  steamos_install_user_files
+  ok "Hermes ${version} installed in ${STEAMOS_PREFIX}."
+}
+
+# Whether /usr is mounted read-only (an image-based system).
+usr_read_only() {
+  local options
+  options=$(findmnt -no OPTIONS --target /usr 2>/dev/null) || return 1
+  case ",${options}," in *,ro,*) return 0 ;; esac
+  return 1
+}
+
+steamos_preflight() {
+  local tool options
+  if [ "$DRY_RUN" = 0 ]; then
+    for tool in bsdtar setcap getcap udevadm findmnt find; do
+      command -v "$tool" >/dev/null || die "${tool} is required for the SteamOS install."
+    done
+  fi
+  # /opt has to be SteamOS' offload bind mount, on the /home file system,
+  # for updates to keep Hermes, and allow the file capabilities it needs.
+  if [ "$(stat -c %d /opt 2>/dev/null)" != "$(stat -c %d /home)" ]; then
+    die "/opt is not on the /home file system here, so a SteamOS update would remove Hermes from it."
+  fi
+  options=$(findmnt -no OPTIONS --target /opt 2>/dev/null || true)
+  case ",${options}," in
+    *,nosuid,*) die "/opt is mounted nosuid, which disables the file capabilities Hermes needs for KMS capture." ;;
+  esac
+}
+
+# Pieces that need the system image to change, which SteamOS does not allow.
+steamos_skip_extras() {
+  step "Optional pieces"
+  info "Hermes-KMS, EVDI, Hermes' Gamescope and login screen streaming need packages"
+  info "or kernel modules in SteamOS' read-only image; they are not installed here."
+}
+
+# ---------------------------------------------------------------------------
 # Steps
 
 preflight() {
@@ -913,12 +1172,18 @@ preflight() {
   fi
   detect_distro
   info "Distribution: ${distro} ${distro_version}, kernel $(uname -r), user ${USER}."
+  if [ "$distro" = steamos ]; then
+    steamos_preflight
+  fi
   if systemctl --user is-active --quiet hermes 2>/dev/null; then
     service_was_active=1
   fi
   if [ "$DRY_RUN" = 0 ]; then
     info "sudo will ask for your password once."
-    sudo -v || die "sudo is needed to install packages."
+    if ! sudo -v; then
+      [ "$distro" != steamos ] || die "sudo is needed to install Hermes. SteamOS' account has no password at first: set one with passwd, then run this again."
+      die "sudo is needed to install packages."
+    fi
   fi
   workdir=$(mktemp -d -t hermes-install.XXXXXX)
   if [ "$distro" = ubuntu ]; then
@@ -928,7 +1193,7 @@ preflight() {
 
 install_hermes() {
   step "Hermes"
-  local tag=latest pattern assets url file
+  local tag=latest pattern assets url file version
   [ "$CHANNEL" = nightly ] && tag=nightly
   pattern=$(hermes_package_pattern)
   info "Looking for the ${CHANNEL} package in ${HERMES_REPO}..."
@@ -950,7 +1215,12 @@ install_hermes() {
   fi
   file="${workdir}/$(url_basename "$url")"
   download_verified "$url" "$file"
-  install_local_package "$file"
+  if [ "$distro" = steamos ]; then
+    version=$(hermes_asset_version "$url") || die "could not parse the version of $(url_basename "$url")."
+    steamos_install "$file" "$version"
+  else
+    install_local_package "$file"
+  fi
   ok "Hermes installed."
 }
 
@@ -1809,7 +2079,23 @@ post_install_checks() {
     info "Dry run only: no packages, services or configuration were changed."
     return 0
   fi
-  if command -v hermes >/dev/null 2>&1; then
+  if [ "$distro" = steamos ]; then
+    if [ -x "${STEAMOS_PREFIX}/bin/hermes" ]; then
+      ok "Hermes executable found in ${STEAMOS_PREFIX}/bin."
+    else
+      warn "Hermes executable missing from ${STEAMOS_PREFIX}/bin."
+    fi
+    if [ "$(timeout 30 "${STEAMOS_PREFIX}/bin/hermes" --assets-dir 2>/dev/null)" = "${STEAMOS_PREFIX}/share/hermes" ]; then
+      ok "Hermes runs from ${STEAMOS_PREFIX} and reads its web UI there."
+    else
+      warn "${STEAMOS_PREFIX}/bin/hermes did not report ${STEAMOS_PREFIX}/share/hermes as its assets."
+    fi
+    if command -v getcap >/dev/null 2>&1 && getcap "${STEAMOS_PREFIX}/bin/hermes" 2>/dev/null | grep -q cap_sys_admin; then
+      ok "Hermes has the capabilities KMS capture needs."
+    else
+      warn "Hermes is missing its file capabilities; KMS capture will not work."
+    fi
+  elif command -v hermes >/dev/null 2>&1; then
     ok "Hermes executable found in PATH."
   else
     warn "Hermes executable missing from PATH."
@@ -1851,6 +2137,7 @@ summary() {
     info "Update summary (1=updated; 0=unchanged/skipped): Hermes=$updated_hermes KMS=$updated_kms Gamescope=$updated_gamescope EVDI=$updated_evdi"
   fi
   info "Web UI: https://localhost:47990 (create a username and password on first visit)."
+  [ "$distro" = steamos ] && info "Installed in ${STEAMOS_PREFIX}, which SteamOS updates keep."
   [ "$kms_ready" = 1 ] && info "Hermes-KMS: DKMS installed for this kernel."
   [ "$did_kwin_virtual" = 1 ] && info "KWin virtual desktop: enabled (needs KDE Plasma 6 Wayland)."
   [ "$did_broker" = 1 ] && info "Private-seat brokers: configured."
@@ -1919,7 +2206,9 @@ update_hermes() {
     return 0
   fi
   backup_config_for_update
-  if [ "$relation" = same ]; then
+  if [ "$distro" = steamos ]; then
+    steamos_install "$file" "$candidate"
+  elif [ "$relation" = same ]; then
     install_local_update_package "$file"
   else
     install_local_package "$file"
@@ -2191,10 +2480,13 @@ EOF
 
 run_updater() {
   update_hermes
-  update_kms
-  update_gamescope
-  update_evdi
-  update_isolation_method
+  # Nothing else can be installed on SteamOS.
+  if [ "$distro" != steamos ]; then
+    update_kms
+    update_gamescope
+    update_evdi
+    update_isolation_method
+  fi
   finish_update_service
   post_install_checks
   summary
@@ -2229,6 +2521,12 @@ main() {
       command -v sudo >/dev/null || die "sudo is required."
       command -v udevadm >/dev/null || die "udevadm is required."
     fi
+    # Only SteamOS is refused: this setup also serves distributions the
+    # package installer does not, so detect_distro must not run here.
+    # shellcheck disable=SC1090
+    if [ -r "$os_release_file" ] && [ "$(. "$os_release_file" && echo "${ID:-}")" = steamos ]; then
+      die "Hermes-KMS is not installed on SteamOS, so there is no pre-login capture to set up."
+    fi
     workdir=$(mktemp -d -t hermes-install.XXXXXX)
     configure_prelogin_render_access || die "could not configure Hermes-KMS host render access."
     return 0
@@ -2239,10 +2537,14 @@ main() {
     return 0
   fi
   install_hermes
-  install_kms
-  install_evdi_if_needed
-  install_isolated
-  setup_prelogin
+  if [ "$distro" = steamos ]; then
+    steamos_skip_extras
+  else
+    install_kms
+    install_evdi_if_needed
+    install_isolated
+    setup_prelogin
+  fi
   enable_service
   post_install_checks
   summary

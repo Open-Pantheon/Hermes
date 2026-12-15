@@ -24,9 +24,10 @@ curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/i
 ```
 
 The official script supports **x86_64 Arch/CachyOS, Ubuntu 24.04 or 26.04,
-and Fedora 43, 44 or 45** on systems with systemd. It needs `curl`, `sudo`, and
+and Fedora 43, 44 or 45** on systems with systemd, and installs a portable
+Hermes on **SteamOS** ([SteamOS](#steamos)). It needs `curl`, `sudo`, and
 `sha256sum`. Use the [image-based instructions](#image-based-distributions-bazzite-silverblue-steamos)
-for Bazzite, Silverblue, or SteamOS. You can
+for Bazzite or Silverblue. You can
 [read the script on GitHub](https://github.com/Open-Pantheon/Hermes/blob/main/scripts/install.sh)
 or [preview the commands](#update-preview-or-inspect) before installing.
 
@@ -257,6 +258,55 @@ repository builds a derived Bazzite image with the module in it
 Switching to that image drops packages layered with `rpm-ostree`, so layer Hermes
 again afterwards. Hermes-KMS hands its device to the user logged in at the
 machine, so a machine meant to stream from boot needs automatic login.
+
+#### SteamOS
+
+SteamOS reports itself as like Arch, but pacman cannot install into its image,
+and SteamOS lags Arch: the Arch package needs a newer glibc, OpenSSL and Qt
+than SteamOS has. So each Hermes release and nightly also carries a SteamOS
+build, `hermes-steamos-VERSION-x86_64.tar.zst`, and the installer recognizes
+SteamOS and installs that one. A SteamOS derivative gets the same install only
+when its `/usr` is read-only; any other Arch system keeps using pacman.
+
+```bash
+passwd   # once: SteamOS' account has no password, and sudo needs one
+curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash
+```
+
+- **Which SteamOS.** SteamOS 3.8 and later. The build is made on SteamOS 3.8
+  with its own libraries, Qt included, and those keep working in later
+  releases. CI checks it against the package lists of the SteamOS 3.8, 3.9 and
+  3.10 images and runs it on each (`packaging/steamos`). The installer refuses
+  an older SteamOS.
+- **Where.** Everything goes to `/opt/hermes`. On SteamOS, `/opt` is a bind
+  mount of `/home/.steamos/offload/opt`, so system updates keep it. The tree
+  belongs to root: `hermes` runs with file capabilities for KMS capture, so
+  nothing it loads may be writable by your account.
+- **Libraries.** Everything comes from SteamOS itself, except the few libraries
+  its image does not have (miniupnpc, and Hermes' own PyroWave), which are in
+  `/opt/hermes/lib`.
+- **Service and menu.** The service is `~/.config/systemd/user/hermes.service`,
+  and the menu entries, the tray and Game Mode's included, are in
+  `~/.local/share/applications`. The udev rule for virtual input is
+  `/etc/udev/rules.d/60-hermes.rules`. SteamOS drops changes to `/etc` on
+  update, so the installer adds that rule to the list SteamOS keeps
+  (`/etc/atomic-update.conf.d/hermes.conf`).
+- **Not installed.** Hermes-KMS, EVDI, Hermes' Gamescope and login screen
+  streaming need changes to the read-only image. Detached desktops need a
+  newer KWin screencast protocol than SteamOS 3.8 has, so the SteamOS build
+  leaves `hermes-detached-session` out.
+- **Builds.** SteamOS builds start after Hermes 0.8.0. Until a release has one,
+  the installer offers the nightly; `--nightly` picks it outright.
+
+`--update` replaces the whole tree. A running Hermes keeps its old files until
+it restarts. To remove Hermes:
+
+```bash
+systemctl --user disable --now hermes
+rm ~/.config/systemd/user/hermes.service ~/.local/share/applications/io.github.mroz59.Hermes*.desktop
+sudo rm -rf /opt/hermes /etc/udev/rules.d/60-hermes.rules /etc/modules-load.d/hermes.conf \
+  /etc/atomic-update.conf.d/hermes.conf
+```
 
 **A headless session instead.** `packaging/container` holds a runtime image that
 runs Hermes on a headless sway session, separate from the desktop; only the
@@ -491,7 +541,8 @@ once, from Desktop Mode:
 1. Switch to Desktop Mode.
 2. In Steam, *Games* → *Add a Non-Steam Game to My Library* → *Browse*.
 3. Pick **Hermes (Game Mode)** from the application list, or
-   `/usr/bin/hermes-gamemode` directly.
+   `/usr/bin/hermes-gamemode` directly (`/opt/hermes/bin/hermes-gamemode` on
+   SteamOS).
 4. Return to Game Mode. It is in the library under *Non-Steam*.
 
 Launch it like a game. The D-pad moves between the buttons, `A` presses, and

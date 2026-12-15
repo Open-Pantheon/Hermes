@@ -1021,4 +1021,175 @@ done
   [ "$did_broker" = 1 ]
 )
 
+# SteamOS says ID_LIKE=arch but is not installed like Arch.
+steamos_assets='https://example.invalid/hermes-streaming-0.9.0+abc1234-1-x86_64.pkg.tar.zst
+https://example.invalid/hermes-streaming-debug-0.9.0+abc1234-1-x86_64.pkg.tar.zst
+https://example.invalid/hermes-steamos-0.9.0+abc1234-x86_64.tar.zst'
+(
+  os_release_file="$workdir/os-release-steamos"
+  printf 'NAME="SteamOS"\nID=steamos\nID_LIKE=arch\nVERSION_ID=3.8.1\nVARIANT_ID=steamdeck\n' >"$os_release_file"
+  detect_distro
+  [ "$distro" = steamos ] || { echo "FAIL: SteamOS was detected as $distro" >&2; exit 1; }
+  # It installs the SteamOS build, never the Arch package.
+  [ "$(hermes_package_name)" = hermes-steamos ]
+  url=$(release_asset_url "$steamos_assets" "$(hermes_package_pattern)")
+  [ "$url" = https://example.invalid/hermes-steamos-0.9.0+abc1234-x86_64.tar.zst ]
+  [ "$(hermes_asset_version "$url")" = 0.9.0+abc1234 ]
+)
+(
+  os_release_file="$workdir/os-release-cachyos"
+  printf 'NAME="CachyOS Linux"\nID=cachyos\nID_LIKE=arch\n' >"$os_release_file"
+  detect_distro
+  [ "$distro" = arch ] || { echo "FAIL: CachyOS was detected as $distro" >&2; exit 1; }
+  url=$(release_asset_url "$steamos_assets" "$(hermes_package_pattern)")
+  [ "$url" = https://example.invalid/hermes-streaming-0.9.0+abc1234-1-x86_64.pkg.tar.zst ]
+)
+# Only SteamOS, or a derivative with its layout and a read-only /usr, leaves
+# pacman: an Arch system that installs Hermes with pacman today keeps doing so.
+(
+  steamos_offload="$workdir/no-offload"
+  ro=0
+  usr_read_only() { [ "$ro" = 1 ]; }
+  detected() {
+    printf '%b' "$1" >"$workdir/os-release-case"
+    os_release_file="$workdir/os-release-case"
+    detect_distro
+    [ "$distro" = "$2" ] || { echo "FAIL: $1 (read-only /usr: $ro, offload: $3) was detected as $distro, not $2" >&2; exit 1; }
+  }
+  # A read-only /usr that a pacman hook remounts is still Arch.
+  ro=1
+  detected 'ID=arch\n' arch none
+  detected 'ID=cachyos\nID_LIKE=arch\n' arch none
+  # SteamOS in developer mode, /usr writable, is still SteamOS: updates wipe /usr.
+  ro=0
+  detected 'ID=steamos\nID_LIKE=arch\n' steamos none
+  # A derivative that calls itself like SteamOS: pacman while /usr is writable.
+  detected 'ID=holo\nID_LIKE="steamos arch"\n' arch none
+  ro=1
+  detected 'ID=holo\nID_LIKE="steamos arch"\n' steamos none
+  # Or one that only keeps SteamOS' offload directory.
+  mkdir -p "$workdir/offload"
+  steamos_offload="$workdir/offload"
+  detected 'ID=arch\n' steamos present
+  ro=0
+  detected 'ID=arch\n' arch present
+)
+
+# The SteamOS build is unpacked, checked against this system and swapped in
+# whole. Needs bsdtar and zstd, as SteamOS has.
+if command -v bsdtar >/dev/null 2>&1 && command -v zstd >/dev/null 2>&1; then
+(
+  distro=steamos
+  CHANNEL=nightly
+  STEAMOS_PREFIX="$workdir/opt/hermes"
+  HOME="$workdir/steamos-install-home"
+  unset XDG_CONFIG_HOME XDG_DATA_HOME
+  STEAMOS_LOADER=$(LC_ALL=C readelf -l /bin/sh | sed -n 's/.*interpreter: \(.*\)]$/\1/p')
+  [ -x "$STEAMOS_LOADER" ]
+  os_release_file="$workdir/os-release-steamos-3.9"
+  printf 'ID=steamos\nID_LIKE=arch\nVERSION_ID=3.9.8\n' >"$os_release_file"
+  # The file operations run; what needs root (/etc, capabilities) is recorded.
+  events="$workdir/steamos-root-commands"
+  as_root() {
+    printf '%s\n' "$*" >>"$events"
+    case "$1" in chown | setcap | install | modprobe | udevadm) return 0 ;; esac
+    "$@"
+  }
+
+  tree="$workdir/steamos-tree"
+  mkdir -p "$tree/bin" "$tree/lib/hermes" "$tree/lib/systemd/user" "$tree/lib/udev/rules.d" \
+    "$tree/lib/modules-load.d" "$tree/share/applications" "$tree/share/hermes-portable" \
+    "$tree/share/icons/hicolor/scalable/apps" "$tree/share/hermes"
+  cp /bin/true "$tree/bin/hermes"
+  printf 'steamos_minimum=3.8\n' >"$tree/share/hermes-portable/build"
+  printf '[Service]\nExecStart=hermes\n' >"$tree/lib/systemd/user/hermes.service"
+  printf 'KERNEL=="uinput"\n' >"$tree/lib/udev/rules.d/60-hermes.rules"
+  printf 'uhid\n' >"$tree/lib/modules-load.d/60-hermes.conf"
+  printf '[Desktop Entry]\nExec=hermes\n' >"$tree/share/applications/io.github.mroz59.Hermes.terminal.desktop"
+  printf '<svg/>\n' >"$tree/share/icons/hicolor/scalable/apps/hermes.svg"
+  # A tool that links a library this system lacks is left out.
+  if command -v cc >/dev/null 2>&1; then
+    printf 'int gone(void) { return 0; }\n' >"$workdir/gone.c"
+    printf 'int gone(void);\nint main(void) { return gone(); }\n' >"$workdir/tray.c"
+    cc -shared -fPIC -Wl,-soname,libhermes-test-gone.so.1 -o "$workdir/libhermes-test-gone.so.1" "$workdir/gone.c"
+    cc -o "$tree/bin/hermes-tray" "$workdir/tray.c" "$workdir/libhermes-test-gone.so.1"
+    rm -f "$workdir/libhermes-test-gone.so.1"
+  fi
+  tarball="$workdir/hermes-steamos-0.9.0+abc1234-x86_64.tar.zst"
+  tar -C "$tree" --zstd -cf "$tarball" .
+
+  # Too old a SteamOS for the build: nothing is installed.
+  printf 'ID=steamos\nID_LIKE=arch\nVERSION_ID=3.7.7\n' >"$workdir/os-release-steamos-3.7"
+  if (os_release_file="$workdir/os-release-steamos-3.7"; steamos_install "$tarball" 0.9.0+abc1234 >/dev/null 2>&1); then
+    echo "FAIL: a build for SteamOS 3.8 was installed on 3.7" >&2
+    exit 1
+  fi
+  [ ! -e "$STEAMOS_PREFIX" ] || { echo "FAIL: a refused install left $STEAMOS_PREFIX" >&2; exit 1; }
+
+  mkdir -p "$STEAMOS_PREFIX/bin"
+  printf 'old\n' >"$STEAMOS_PREFIX/bin/stale"
+  steamos_install "$tarball" 0.9.0+abc1234 >/dev/null 2>&1
+  [ -x "$STEAMOS_PREFIX/bin/hermes" ]
+  [ ! -e "$STEAMOS_PREFIX/bin/stale" ] || { echo "FAIL: the previous tree was not replaced" >&2; exit 1; }
+  [ ! -e "$STEAMOS_PREFIX.new" ] && [ ! -e "$STEAMOS_PREFIX.old" ]
+  manifest="$STEAMOS_PREFIX/share/hermes-portable/manifest"
+  grep -qx 'version=0.9.0+abc1234' "$manifest"
+  grep -qx 'channel=nightly' "$manifest"
+  grep -qx "sha256=$(sha256sum "$tarball" | cut -d ' ' -f1)" "$manifest"
+  [ "$(steamos_installed_version)" = 0.9.0+abc1234 ]
+  grep -qx "setcap $STEAMOS_CAPABILITIES $STEAMOS_PREFIX.new/bin/hermes" "$events"
+  grep -qx "chown -R root:root -- $STEAMOS_PREFIX.new" "$events"
+  grep -q ' /etc/atomic-update.conf.d/hermes.conf$' "$events"
+  grep -qx "ExecStart=$STEAMOS_PREFIX/bin/hermes" "$HOME/.config/systemd/user/hermes.service"
+  if command -v cc >/dev/null 2>&1; then
+    [ ! -e "$STEAMOS_PREFIX/bin/hermes-tray" ] || { echo "FAIL: a tool that cannot load was installed" >&2; exit 1; }
+    printf '%s\n' "${notes[@]}" | grep -q '^hermes-tray was left out'
+  fi
+)
+fi
+
+# The portable install's user service and menu entries.
+(
+  distro=steamos
+  STEAMOS_PREFIX="$workdir/opt-hermes"
+  HOME="$workdir/home"
+  unset XDG_CONFIG_HOME XDG_DATA_HOME
+  mkdir -p "$STEAMOS_PREFIX/bin" "$STEAMOS_PREFIX/lib/systemd/user" "$STEAMOS_PREFIX/share/applications" \
+    "$STEAMOS_PREFIX/share/icons/hicolor/scalable/apps" "$STEAMOS_PREFIX/share/hermes-portable"
+  printf '#!/bin/sh\n' >"$STEAMOS_PREFIX/bin/hermes"
+  chmod +x "$STEAMOS_PREFIX/bin/hermes"
+  printf '<svg/>\n' >"$STEAMOS_PREFIX/share/icons/hicolor/scalable/apps/hermes.svg"
+  printf '[Unit]\nDescription=Hermes\n\n[Service]\nExecStartPre=/bin/sleep 5\nExecStart=hermes\nExecStopPost=-/usr/bin/hermes-monitor-recovery\n' \
+    >"$STEAMOS_PREFIX/lib/systemd/user/hermes.service"
+  printf '[Desktop Entry]\nExec=/usr/bin/env systemctl start --user hermes\n\n[Desktop Action RunInTerminal]\nExec=gio launch /usr/share/applications/io.github.mroz59.Hermes.terminal.desktop\n' \
+    >"$STEAMOS_PREFIX/share/applications/io.github.mroz59.Hermes.desktop"
+  printf '[Desktop Entry]\nExec=hermes\nTerminal=true\n' >"$STEAMOS_PREFIX/share/applications/io.github.mroz59.Hermes.terminal.desktop"
+  # hermes-gamemode was left out (it could not load), so is its entry.
+  printf '[Desktop Entry]\nExec=/usr/bin/hermes-gamemode\n' >"$STEAMOS_PREFIX/share/applications/io.github.mroz59.Hermes.GameMode.desktop"
+  printf 'version=0.8.0-1\nchannel=release\n' >"$STEAMOS_PREFIX/share/hermes-portable/manifest"
+  # Enabled by an earlier pacman install, whose unit an update deleted.
+  mkdir -p "$HOME/.config/systemd/user/graphical-session.target.wants"
+  ln -s /usr/lib/systemd/user/hermes.service "$HOME/.config/systemd/user/graphical-session.target.wants/hermes.service"
+
+  steamos_install_user_files >/dev/null
+  unit="$HOME/.config/systemd/user/hermes.service"
+  apps="$HOME/.local/share/applications"
+  grep -qx "ExecStart=$STEAMOS_PREFIX/bin/hermes" "$unit"
+  grep -qx "ExecStopPost=-$STEAMOS_PREFIX/bin/hermes-monitor-recovery" "$unit"
+  grep -qx "Environment=PATH=$STEAMOS_PREFIX/bin:/usr/local/bin:/usr/bin" "$unit"
+  grep -qx 'ExecStartPre=/bin/sleep 5' "$unit"
+  [ "$(readlink "$HOME/.config/systemd/user/graphical-session.target.wants/hermes.service")" = "$unit" ] ||
+    { echo "FAIL: the old pacman unit stayed enabled" >&2; exit 1; }
+  grep -qx 'Exec=/usr/bin/env systemctl start --user hermes' "$apps/io.github.mroz59.Hermes.desktop"
+  grep -qx "Exec=gio launch $apps/io.github.mroz59.Hermes.terminal.desktop" "$apps/io.github.mroz59.Hermes.desktop"
+  grep -qx "Exec=$STEAMOS_PREFIX/bin/hermes" "$apps/io.github.mroz59.Hermes.terminal.desktop"
+  [ ! -e "$apps/io.github.mroz59.Hermes.GameMode.desktop" ] || { echo "FAIL: a menu entry for a missing tool" >&2; exit 1; }
+  [ -f "$HOME/.local/share/icons/hicolor/scalable/apps/hermes.svg" ]
+  [ "$(installed_package_version hermes-steamos)" = 0.8.0-1 ]
+  if installed_package_version hermes-kms-dkms-git >/dev/null; then
+    echo "FAIL: SteamOS reported a Hermes-KMS package" >&2
+    exit 1
+  fi
+)
+
 echo "Installer offline helper tests passed."

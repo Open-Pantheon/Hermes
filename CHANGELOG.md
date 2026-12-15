@@ -13,6 +13,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ### Added
 
+- Install Hermes on SteamOS 3.8 and later, tray and Game Mode tool included. Releases and nightlies carry a SteamOS build, `hermes-steamos-VERSION-x86_64.tar.zst`, made on SteamOS 3.8 against its own libraries and checked against the SteamOS 3.8, 3.9 and 3.10 images. The installer no longer takes SteamOS for Arch: it unpacks that build into `/opt/hermes`, which SteamOS updates keep, then adds the user service, the menu entries and the virtual input udev rule.
+- `hermes --assets-dir` prints where Hermes reads its web UI and other assets.
 - Always keep Hermes running (Linux, off by default): starts Hermes again about 10 seconds after it ends, unless it was stopped on purpose. A Hermes that keeps failing to start is left stopped after 10 tries in 5 minutes.
 
 ### Documentation
@@ -27,6 +29,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ### Changed
 
+- Hermes and its tray read their web UI, shaders and icons from `share/` beside their `bin` directory when it is there, so Hermes runs from outside `/usr`. A package in `/usr` reads the same files as before.
 - Call the Hermes-KMS virtual display backend beta instead of experimental. EVDI stays the default.
 - Leave the 10-bit HDR desktop on Hermes-KMS (Plasma) setting off by default and mark it beta. Turn it on in Audio/Video to use it. Turning it on now says that it takes effect after logging out and back in.
 
