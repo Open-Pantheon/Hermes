@@ -4063,7 +4063,7 @@ exec "$@"
           // physical monitor instead would hand the client the host desktop it
           // asked to be kept away from, so the launch fails here.
           if (!VDISPLAY::activateVirtualDisplayOutput(vdisplayName)) {
-            const char *backend_label = VDISPLAY::isHermesKmsDisplay(vdisplayName) ? "Hermes-KMS" : "EVDI";
+            const char *backend_label = VDISPLAY::isHermesKmsDisplay(vdisplayName) ? "Hermes-KMS" : (!VDISPLAY::getNiriOutputName(vdisplayName).empty() ? "niri" : "EVDI");
             if (VDISPLAY::graphicalSessionPresent() == false) {
               // This app joins the host's desktop (its layout is extend,
               // mirror, primary or exclusive), and nobody is logged into one.

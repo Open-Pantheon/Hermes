@@ -724,10 +724,17 @@ namespace VDISPLAY {
       const int budget_ms = std::max(500, std::min(deadline_ms, 4000));
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
       while (true) {
-        const auto outputs = request(nlohmann::json("Outputs"), 1000);
-        if (outputs && outputs->is_object()) {
-          const auto it = outputs->find(name);
-          if (it != outputs->end() && it->is_object()) {
+        const auto outputs_reply = request(nlohmann::json("Outputs"), 1000);
+        if (outputs_reply && outputs_reply->is_object()) {
+          const auto map_it = outputs_reply->find("Outputs");
+          if (map_it == outputs_reply->end() || !map_it->is_object()) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+          }
+          const auto &outputs = *map_it;
+          const auto it = outputs.find(name);
+          if (it != outputs.end() && it->is_object()) {
             const auto cur = it->find("current_mode");
             const auto modes = it->find("modes");
             if (cur != it->end() && cur->is_number_integer() && modes != it->end() && modes->is_array()) {
