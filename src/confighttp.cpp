@@ -2350,7 +2350,10 @@ namespace confighttp {
 
     const auto client = nvhttp::request_client(request->userp);
     nvhttp::clear_hestia_session_prepare(client->uuid);
-    const bool stopped = nvhttp::find_and_stop_session(client->uuid, true);
+    // A launch whose stream never connected would turn every other launch down
+    // until it times out.
+    const bool cancelled = rtsp_stream::cancel_pending_launch(client->uuid);
+    const bool stopped = nvhttp::find_and_stop_session(client->uuid, true) || cancelled;
     BOOST_LOG(debug) << "[HestiaAPI] session stop requested by client=" << client->uuid
                      << " stopped=" << stopped;
     send_response(response, {{"ok", true}, {"stopped", stopped}});
