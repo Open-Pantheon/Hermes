@@ -27,6 +27,16 @@ namespace {
   }
 }  // namespace
 
+TEST(HermesColor, OutputsTakeTheNearestLuminanceAnEdidCanSay) {
+  using video::screen_luminance_t;
+  EXPECT_EQ(output_luminance({1300, 800, 5}), (screen_luminance_t {1300, 800, 5}));
+  // Zeros mean that the client doesn't know.
+  EXPECT_EQ(output_luminance({600, 0, 0}), (screen_luminance_t {600, 0, 0}));
+  EXPECT_EQ(output_luminance({80, 20, 9000}), (screen_luminance_t {100, 52, 9000}));
+  EXPECT_EQ(output_luminance({20000, 20000, 5}), (screen_luminance_t {10000, 10000, 5}));
+  EXPECT_EQ(output_luminance({500, 800, 60000}), (screen_luminance_t {500, 500, 50000}));
+}
+
 TEST(HermesColor, UnknownStateAndSdrAreNotHdr) {
   color_t color {};
   EXPECT_FALSE(color.known());

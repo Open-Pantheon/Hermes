@@ -7,6 +7,7 @@
 
 // standard includes
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -780,6 +781,25 @@ namespace nvhttp {
     return (int) (fps < 1000 ? fps * 1000 : fps);
   }
 
+  /** A launch argument that is a whole number, or 0. */
+  static std::uint32_t number_arg(const args_t &args, const char *name) {
+    const auto text = get_arg(args, name, "");
+    const auto end = text.data() + text.size();
+    std::uint32_t number = 0;
+    const auto [last, error] = std::from_chars(text.data(), end, number);
+    return error == std::errc {} && last == end ? number : 0;
+  }
+
+  /** What the client says its screen shows of HDR; nothing without a peak. */
+  static std::optional<video::screen_luminance_t> screen_luminance(const args_t &args) {
+    const video::screen_luminance_t screen {
+      .peak = number_arg(args, "hdrMaxLuminance"),
+      .frame_average = number_arg(args, "hdrMaxFrameAverageLuminance"),
+      .min = number_arg(args, "hdrMinLuminance"),
+    };
+    return screen.peak ? std::optional {screen} : std::nullopt;
+  }
+
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
@@ -867,6 +887,7 @@ namespace nvhttp {
     launch_session->surround_params = (get_arg(args, "surroundParams", ""));
     launch_session->gcmap = util::from_view(get_arg(args, "gcmap", "0"));
     launch_session->enable_hdr = util::from_view(get_arg(args, "hdrMode", "0"));
+    launch_session->screen_luminance = screen_luminance(args);
     launch_session->prefer_vulkan_video = config::video.encoder.empty() && get_arg(args, "preferVulkanVideo", "0") == "1";
     launch_session->strict_gpu_only = get_arg(args, "strictGpuOnly", "0") == "1";
     launch_session->virtual_display = util::from_view(get_arg(args, "virtualDisplay", "0")) || named_cert_p->always_use_virtual_display;
@@ -2510,7 +2531,7 @@ namespace nvhttp {
         }
       }
 
-      if (!VDISPLAY::configureVirtualDisplayHdr(proc::proc.display_name, launch_session->enable_hdr)) {
+      if (!VDISPLAY::configureVirtualDisplayHdr(proc::proc.display_name, launch_session->enable_hdr, launch_session->screen_luminance)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
         tree.put("root.<xmlattr>.status_message", "The virtual display could not apply the requested HDR/SDR mode.");

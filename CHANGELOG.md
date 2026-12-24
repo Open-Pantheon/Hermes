@@ -22,6 +22,10 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   desktop, not only in independent client sessions. It is the host's default
   input during the stream, and the input chosen before comes back afterwards.
   Clients without any input permission are not heard.
+- An HDR client can say how bright and dark its screen gets, and its virtual
+  monitor then has those limits, so the desktop and games fit their picture to
+  the client. It needs a Hermes-KMS newer than 0.5.0 and a client that sends
+  them.
 - The install script supports PikaOS 4 and Debian testing/unstable, with the
   Ubuntu 26.04 package.
 - The install script runs on distributions it does not know, such as Linux
