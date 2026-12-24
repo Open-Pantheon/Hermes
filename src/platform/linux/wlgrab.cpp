@@ -145,14 +145,15 @@ namespace wl {
 
       auto monitor = interface.monitors[0].get();
 
-      if (!display_name.empty() && display_name.rfind("VIRTUAL-", 0) != 0) {
+      const bool named_virtual = display_name.rfind("VIRTUAL-", 0) == 0 || VDISPLAY::isHermesKmsDisplay(display_name) || VDISPLAY::isEvdiDisplay(display_name);
+      if (!display_name.empty() && !named_virtual) {
         // Not a virtual display, parse as numeric index
         auto streamedMonitor = util::from_view(display_name);
 
         if (streamedMonitor >= 0 && streamedMonitor < interface.monitors.size()) {
           monitor = interface.monitors[streamedMonitor].get();
         }
-      } else if (display_name.rfind("VIRTUAL-", 0) == 0 || VDISPLAY::isHermesKmsDisplay(display_name)) {
+      } else if (named_virtual) {
         // A Hyprland headless output is named by the compositor, not by a DRM
         // connector, so it resolves first and by a different route - but from
         // here on it is matched, selected and captured like any other output.

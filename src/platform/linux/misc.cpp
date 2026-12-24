@@ -1707,6 +1707,10 @@ std::string get_local_ip_for_gateway() {
 #endif
 #ifdef HERMES_BUILD_DRM
     if (VDISPLAY::isHermesKmsDisplay(display_name)) {
+      if (config::video.capture == "wlr" && sources[source::WAYLAND]) {
+        BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with Wayland's protocol"sv;
+        return wl_display(hwdevice_type, display_name, config);
+      }
       BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with KMS"sv;
       return kms_display(hwdevice_type, display_name, config);
     }

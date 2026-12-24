@@ -33,6 +33,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   the details to include.
 
 ### Fixed
+- Allow `capture = wlr` (`wlr-screencopy`) for Hermes-KMS virtual displays instead of forcing driver KMS capture, and route their driver display names to the connector-name monitor lookup in Wayland capture.
 - Cancelling a start in Hestia no longer makes the next start fail with
   "Another client is still completing its RTSP handshake" for ten seconds.
 - Isolated sessions receive the Pause and Menu keys, the Brazilian keyboard's
