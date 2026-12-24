@@ -4453,7 +4453,17 @@ exec "$@"
       }
       // Install after spawning: exact PIDs are now known. The script visits
       // existing windows too, so a fast launch cannot miss its placement.
-      if (!gamescope_pids.empty()) {
+      if (const auto niri_output = VDISPLAY::getNiriOutputName(this->display_name); !niri_output.empty()) {
+        long pgid = -1;
+        if (_process_group.native_handle()) {
+          pgid = static_cast<long>(_process_group.native_handle());
+        }
+        const long initial_pid = _process.valid() ? static_cast<long>(_process.id()) : -1;
+        std::string first_arg = _app.cmd;
+        if (const auto space = first_arg.find_first_of(" \t"); space != std::string::npos) first_arg.resize(space);
+        if (const auto slash = first_arg.find_last_of('/'); slash != std::string::npos) first_arg.erase(0, slash + 1);
+        VDISPLAY::placeNiriWindowsOnVirtualDisplay(niri_output, initial_pid, pgid, first_arg);
+      } else if (!gamescope_pids.empty()) {
         VDISPLAY::placeWindowsOnVirtualDisplay(this->display_name, {"gamescope"}, gamescope_pids);
       } else if (place_steam) {
         VDISPLAY::placeWindowsOnVirtualDisplay(this->display_name, {"steam"});

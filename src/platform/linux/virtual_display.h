@@ -1096,6 +1096,7 @@ namespace VDISPLAY {
    * must also match a launched PID; other local instances are left alone.
    */
   void placeWindowsOnVirtualDisplay(const std::string &displayName, const std::vector<std::string> &windowClasses, const std::vector<std::uint32_t> &gamescopePids = {});
+  void placeNiriWindowsOnVirtualDisplay(const std::string &connector, long initialPid, long pgid, const std::string &matchToken);
   /** Enable/restore exclusive layout for an EVDI virtual display. */
   bool enableExclusiveVirtualDisplay(const std::string &displayName);
   void restoreExclusiveVirtualDisplay();
@@ -1153,6 +1154,10 @@ namespace VDISPLAY {
    * EVDI display in a Hyprland session cannot be composited onto.
    */
   std::string getHyprlandOutputName(const std::string &displayName);
+  /**
+   * @brief Connector name of the native niri runtime output backing a virtual display, or empty.
+   */
+  std::string getNiriOutputName(const std::string &displayName);
 
   /**
    * @brief Get the DRM card index for an EVDI display.

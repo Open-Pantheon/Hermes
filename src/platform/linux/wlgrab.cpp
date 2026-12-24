@@ -159,6 +159,10 @@ namespace wl {
         auto connector = VDISPLAY::getHyprlandOutputName(display_name);
         const char *backend_label = "Hyprland headless";
         if (connector.empty()) {
+          connector = VDISPLAY::getNiriOutputName(display_name);
+          backend_label = "niri native";
+        }
+        if (connector.empty()) {
           connector = VDISPLAY::getHermesKmsConnectorName(display_name);
           backend_label = "Hermes-KMS";
         }

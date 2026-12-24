@@ -1704,6 +1704,10 @@ std::string get_local_ip_for_gateway() {
       BOOST_LOG(info) << "Screencasting Hyprland headless output with Wayland's protocol"sv;
       return wl_display(hwdevice_type, display_name, config);
     }
+    if (!VDISPLAY::getNiriOutputName(display_name).empty()) {
+      BOOST_LOG(info) << "Screencasting niri native virtual output with Wayland's protocol"sv;
+      return wl_display(hwdevice_type, display_name, config);
+    }
 #endif
 #ifdef HERMES_BUILD_DRM
     if (VDISPLAY::isHermesKmsDisplay(display_name)) {

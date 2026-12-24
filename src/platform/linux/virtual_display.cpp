@@ -502,6 +502,7 @@ namespace VDISPLAY {
     EVDI,
     HERMES_KMS,
     HYPRLAND_HEADLESS,
+    NIRI_HEADLESS,
   };
 
   /**
@@ -526,6 +527,9 @@ namespace VDISPLAY {
     if (config::video.virtual_display_backend == "none") {
       return VirtualDisplayBackend::NONE;
     }
+    if (config::video.virtual_display_backend == "niri") {
+      return VirtualDisplayBackend::NIRI_HEADLESS;
+    }
     if (sessionCompositor() == compositor_e::hyprland) {
       return VirtualDisplayBackend::HYPRLAND_HEADLESS;
     }
@@ -549,6 +553,8 @@ namespace VDISPLAY {
         return "Hermes-KMS";
       case VirtualDisplayBackend::HYPRLAND_HEADLESS:
         return "Hyprland headless output";
+      case VirtualDisplayBackend::NIRI_HEADLESS:
+        return "niri native virtual output";
       case VirtualDisplayBackend::NONE:
         return "no";
       case VirtualDisplayBackend::EVDI:
@@ -559,6 +565,131 @@ namespace VDISPLAY {
 
   // Defined with the KScreen backend below; the Hyprland one interpolates
   // output names into its socket commands too.
+  /**
+   * Client for niri's Unix-socket JSON IPC (newline-delimited JSON, Reply = Result<Response, String>).
+   * Avoids spawning `niri msg` subprocesses and discovers the socket from the session runtime dir.
+   */
+  namespace niri_vd {
+    static std::vector<std::filesystem::path> candidate_sockets() {
+      if (const char *explicit_path = std::getenv("NIRI_SOCKET"); explicit_path && *explicit_path) {
+        return {std::filesystem::path(explicit_path)};
+      }
+      const char *xdg_runtime = std::getenv("XDG_RUNTIME_DIR");
+      std::filesystem::path runtime_dir = xdg_runtime && *xdg_runtime ? std::filesystem::path(xdg_runtime) :
+        std::filesystem::path("/run/user") / std::to_string(::getuid());
+      const char *wayland_name = std::getenv("WAYLAND_DISPLAY");
+      std::string prefix = std::string("niri.") + (wayland_name && *wayland_name ? wayland_name : "wayland-1") + ".";
+      std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> entries;
+      std::error_code ec;
+      for (const auto &entry : std::filesystem::directory_iterator(runtime_dir, ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind(prefix, 0) != 0 || name.size() < 4 || name.substr(name.size() - 4) != ".sock") {
+          continue;
+        }
+        entries.emplace_back(entry.last_write_time(ec), entry.path());
+      }
+      std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+      std::vector<std::filesystem::path> out;
+      for (const auto &e : entries) out.push_back(e.second);
+      return out;
+    }
+
+    static std::optional<nlohmann::json> request_on(const std::filesystem::path &socket_path, const nlohmann::json &req, int timeout_ms) {
+      int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (fd < 0) return std::nullopt;
+
+      struct timeval tv {
+        timeout_ms / 1000,
+        (timeout_ms % 1000) * 1000
+      };
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+      sockaddr_un addr {};
+      addr.sun_family = AF_UNIX;
+      const auto path_str = socket_path.string();
+      if (path_str.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return std::nullopt;
+      }
+      std::strncpy(addr.sun_path, path_str.c_str(), sizeof(addr.sun_path) - 1);
+      if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return std::nullopt;
+      }
+
+      std::string payload = req.dump() + "\n";
+      size_t sent = 0;
+      while (sent < payload.size()) {
+        ssize_t n = ::send(fd, payload.data() + sent, payload.size() - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+          ::close(fd);
+          return std::nullopt;
+        }
+        sent += static_cast<size_t>(n);
+      }
+
+      std::string buf;
+      char chunk[8192];
+      while (buf.size() < 1024 * 1024) {
+        ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (n <= 0) break;
+        buf.append(chunk, static_cast<size_t>(n));
+        if (auto pos = buf.find('\n'); pos != std::string::npos) {
+          buf.resize(pos);
+          break;
+        }
+      }
+      ::close(fd);
+      if (buf.empty()) return std::nullopt;
+      try {
+        return nlohmann::json::parse(buf);
+      } catch (...) {
+        return std::nullopt;
+      }
+    }
+
+    static std::optional<nlohmann::json> request(const nlohmann::json &req, int timeout_ms = 2000) {
+      for (const auto &candidate : candidate_sockets()) {
+        auto reply = request_on(candidate, req, timeout_ms);
+        if (reply && reply->is_object() && (reply->contains("Ok") || reply->contains("Err"))) {
+          if (reply->contains("Err")) {
+            BOOST_LOG(error) << "[VDISPLAY/niri] IPC error: " << (*reply)["Err"].dump();
+            return std::nullopt;
+          }
+          return (*reply)["Ok"];
+        }
+      }
+      return std::nullopt;
+    }
+
+    static bool available() {
+      return request(nlohmann::json("Version"), 500).has_value();
+    }
+
+    static std::optional<std::string> create_output(int width, int height, int refresh_hz) {
+      nlohmann::json body;
+      body["width"] = width;
+      body["height"] = height;
+      body["refresh"] = refresh_hz;
+      nlohmann::json req;
+      req["CreateVirtualOutput"] = body;
+      auto reply = request(req, 3000);
+      if (!reply || !reply->is_object()) return std::nullopt;
+      const auto it = reply->find("VirtualOutputCreated");
+      if (it == reply->end() || !it->is_string()) return std::nullopt;
+      return it->get<std::string>();
+    }
+
+    static void remove_output(const std::string &name) {
+      nlohmann::json body;
+      body["output"] = name;
+      nlohmann::json req;
+      req["RemoveVirtualOutput"] = body;
+      request(req, 3000);
+    }
+  }
+
   static bool safe_output_name(const std::string &name);
 
   /**
@@ -1873,6 +2004,7 @@ namespace VDISPLAY {
     bool hermes_kms_sdr_only {false}; // connected SDR-only; every later SET_OUTPUT keeps the flag
     std::string broker_card; // configfs card the broker made for this display, empty when pooled
     bool using_hyprland_headless; // true while Hyprland owns a headless output for this display
+    bool using_niri_headless {false}; // true while niri owns a native virtual output for this display
     std::string connector_name;
     uint64_t session_id;
     std::array<uint64_t, 2> session_token;
@@ -6999,6 +7131,21 @@ namespace VDISPLAY {
       return driver_status;
     }
 
+    if (backend == VirtualDisplayBackend::NIRI_HEADLESS) {
+      evdi_available = false;
+      unload_evdi_library();
+      if (!niri_vd::available()) {
+        BOOST_LOG(error) << "[VDISPLAY] niri IPC socket is not reachable; native virtual displays unavailable.";
+        driver_status = DRIVER_STATUS::NOT_SUPPORTED;
+        return driver_status;
+      }
+
+      driver_status = DRIVER_STATUS::OK;
+      device_open = true;
+      BOOST_LOG(info) << "[VDISPLAY] niri native virtual output backend available - virtual displays supported.";
+      return driver_status;
+    }
+
     // Try to load EVDI library
     evdi_available = load_evdi_library();
 
@@ -7243,6 +7390,7 @@ namespace VDISPLAY {
     vdinfo.hermes_kms_sdr_only = false;
     vdinfo.broker_card.clear();
     vdinfo.using_hyprland_headless = false;
+    vdinfo.using_niri_headless = false;
     vdinfo.session_id = 0;
     vdinfo.session_token = {};
     vdinfo.evdi_buffer_id = 0;
@@ -7279,6 +7427,21 @@ namespace VDISPLAY {
       virtual_displays[guid_str] = vdinfo;
 
       BOOST_LOG(info) << "[VDISPLAY] Hyprland created headless output " << *output << " for " << display_name
+                      << "; it renders on the primary GPU, so no virtual DRM device is involved.";
+      return display_name;
+    }
+
+    if (backend == VirtualDisplayBackend::NIRI_HEADLESS) {
+      const auto output = niri_vd::create_output(static_cast<int>(width), static_cast<int>(height), static_cast<int>(fps_hz));
+      if (!output) {
+        return "";
+      }
+
+      vdinfo.connector_name = *output;
+      vdinfo.using_niri_headless = true;
+      virtual_displays[guid_str] = vdinfo;
+
+      BOOST_LOG(info) << "[VDISPLAY] niri created native virtual output " << *output << " for " << display_name
                       << "; it renders on the primary GPU, so no virtual DRM device is involved.";
       return display_name;
     }
@@ -7645,6 +7808,9 @@ namespace VDISPLAY {
     if (vdinfo.using_hyprland_headless) {
       hyprland::remove_output(vdinfo.connector_name);
     }
+    if (vdinfo.using_niri_headless) {
+      niri_vd::remove_output(vdinfo.connector_name);
+    }
     hermes_kms::forget_secret(vdinfo.session_token.data(), sizeof(vdinfo.session_token));
     lock.unlock();
     kscreen::restore(vdinfo.name);
@@ -7970,7 +8136,7 @@ namespace VDISPLAY {
       // much, and leaving it out made activation return false with no log at
       // all - the mode was never pushed and nothing said why.
       if (display.name == display_name &&
-          (display.using_evdi || display.using_hermes_kms || display.using_hyprland_headless)) {
+          (display.using_evdi || display.using_hermes_kms || display.using_hyprland_headless || display.using_niri_headless)) {
         width = static_cast<int>(display.width);
         height = static_cast<int>(display.height);
         refresh_rate = static_cast<int>(display.fps);
@@ -8001,12 +8167,25 @@ namespace VDISPLAY {
     return {};
   }
 
+  std::string getNiriOutputName(const std::string &displayName) {
+    std::lock_guard<std::mutex> lock(vdisplay_mutex);
+    for (const auto &[guid, vdinfo] : virtual_displays) {
+      if (vdinfo.name == displayName && vdinfo.using_niri_headless) {
+        return vdinfo.connector_name;
+      }
+    }
+    return {};
+  }
+
   static std::string virtual_display_connector_name(const std::string &display_name) {
     // A Hyprland headless output has no DRM connector at all - the name is what
     // Hyprland called it - but it is the same kind of answer to the same
     // question every caller here asks: what does the compositor call this
     // display.
     if (auto output = getHyprlandOutputName(display_name); !output.empty()) {
+      return output;
+    }
+    if (auto output = getNiriOutputName(display_name); !output.empty()) {
       return output;
     }
     if (auto connector = getHermesKmsConnectorName(display_name); !connector.empty()) {
@@ -8073,6 +8252,90 @@ namespace VDISPLAY {
     if (kscreen::is_active(displayName)) {
       kscreen::place_windows(displayName, windowClasses, gamescopePids);
     }
+  }
+
+  void placeNiriWindowsOnVirtualDisplay(const std::string &connector, long initialPid, long pgid, const std::string &matchToken) {
+    std::string token;
+    for (char c : matchToken) token += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (token.size() < 4) token.clear();
+
+    std::thread([connector, initialPid, pgid, token]() {
+      std::set<long long> handled_once;
+      for (int attempt = 0; attempt < 30; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(attempt == 0 ? 150 : 500));
+
+        auto ws_reply = niri_vd::request(nlohmann::json("Workspaces"), 1000);
+        if (!ws_reply || !ws_reply->is_object() || !ws_reply->contains("Workspaces") || !(*ws_reply)["Workspaces"].is_array()) {
+          return;
+        }
+
+        std::map<long long, std::string> ws_output;
+        std::set<std::string> known_outputs;
+        for (const auto &w : (*ws_reply)["Workspaces"]) {
+          if (!w.is_object() || !w.contains("id") || !w["id"].is_number_integer()) continue;
+          std::string out;
+          if (w.contains("output") && w["output"].is_string()) out = w["output"].get<std::string>();
+          ws_output[w["id"].get<long long>()] = out;
+          if (!out.empty()) known_outputs.insert(out);
+        }
+
+        if (!known_outputs.count(connector)) {
+          return;
+        }
+
+        auto win_reply = niri_vd::request(nlohmann::json("Windows"), 1000);
+        if (!win_reply || !win_reply->is_object() || !win_reply->contains("Windows") || !(*win_reply)["Windows"].is_array()) {
+          continue;
+        }
+
+        for (const auto &w : (*win_reply)["Windows"]) {
+          if (!w.is_object() || !w.contains("id") || !w["id"].is_number_integer()) continue;
+          const long long id = w["id"].get<long long>();
+          long long ws_id = -1;
+          if (w.contains("workspace_id") && w["workspace_id"].is_number_integer()) ws_id = w["workspace_id"].get<long long>();
+
+          bool match = false;
+          if (w.contains("pid") && w["pid"].is_number_integer()) {
+            const long pid = w["pid"].get<long>();
+            if (pid > 0 && (pid == initialPid || (pgid > 0 && ::getpgid(static_cast<pid_t>(pid)) == pgid))) {
+              match = true;
+            }
+          }
+          if (!match && !token.empty() && w.contains("app_id") && w["app_id"].is_string()) {
+            std::string app_id = w["app_id"].get<std::string>();
+            for (auto &ch : app_id) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (app_id.find(token) != std::string::npos) match = true;
+          }
+          if (!match) continue;
+
+          const bool already_there = ws_output.count(ws_id) && ws_output[ws_id] == connector;
+          if (!already_there) {
+            nlohmann::json body;
+            body["id"] = id;
+            body["output"] = connector;
+            nlohmann::json action;
+            action["MoveWindowToMonitor"] = body;
+            nlohmann::json req;
+            req["Action"] = action;
+            niri_vd::request(req, 1000);
+          }
+
+          if (!handled_once.count(id)) {
+            handled_once.insert(id);
+
+            nlohmann::json fbody;
+            fbody["id"] = id;
+            nlohmann::json faction;
+            faction["FocusWindow"] = fbody;
+            nlohmann::json freq;
+            freq["Action"] = faction;
+            niri_vd::request(freq, 1000);
+
+
+          }
+        }
+      }
+    }).detach();
   }
 
   namespace {
