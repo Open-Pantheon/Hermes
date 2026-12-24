@@ -35,6 +35,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 ### Fixed
 - Cancelling a start in Hestia no longer makes the next start fail with
   "Another client is still completing its RTSP handshake" for ten seconds.
+- Isolated sessions receive the Pause and Menu keys, the Brazilian keyboard's
+  `/ ?` key and its keypad's `.`.
 - A client that crashed or lost its network no longer leaves its keys and
   mouse buttons held down on the host for ten seconds. They are released after
   one second of silence. A key released after the input permission is turned
