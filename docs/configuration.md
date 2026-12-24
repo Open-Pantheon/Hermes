@@ -1418,8 +1418,8 @@ You need to use the id value inside the parenthesis, e.g. `1`.
         <td colSpan={2}>
 
 Selects which Linux virtual-display driver Hermes uses for new virtual-display sessions:
-<code>evdi</code> (stable default), <code>hermes_kms</code> (zero-copy, experimental), or
-<code>none</code>.
+<code>evdi</code> (stable default), <code>hermes_kms</code> (zero-copy, experimental),
+<code>niri</code> (native niri virtual output, SDR), or <code>none</code>.
 
 Several features exist only with <code>hermes_kms</code>: zero-copy capture on AMD/Intel,
 HDR10 on a virtual display, <code>hermes_kms_multi_output</code>,
@@ -1431,6 +1431,14 @@ back to EVDI when it is selected but unavailable.
 because the output it streams already exists - a headless compositor session is the usual
 case. It also stops Hermes reporting readiness problems for a driver that host never uses.
 <code>headless</code> is accepted as an older spelling of <code>none</code>.
+
+<code>niri</code> creates runtime virtual outputs in the host's own niri session over niri's
+JSON IPC socket (no kernel virtual-DRM module and no private compositor). Hermes moves the
+launched app's new windows onto that output and removes the output when the session ends.
+It requires a niri build with the <code>CreateVirtualOutput</code>/<code>RemoveVirtualOutput</code>
+IPC requests (upstream until niri PR #4954 merges). Capture uses <code>wlr-screencopy</code> and
+is SDR only: HDR clients are switched to SDR with a client notice. Hermes records created
+outputs under its state directory and removes leftovers at next startup if it crashed.
 
     </td>
     </tr>

@@ -1096,7 +1096,7 @@ namespace VDISPLAY {
    * must also match a launched PID; other local instances are left alone.
    */
   void placeWindowsOnVirtualDisplay(const std::string &displayName, const std::vector<std::string> &windowClasses, const std::vector<std::uint32_t> &gamescopePids = {});
-  void placeNiriWindowsOnVirtualDisplay(const std::string &connector, long initialPid, long pgid, const std::string &matchToken);
+  void placeNiriWindowsOnVirtualDisplay(const std::string &connector, std::shared_ptr<std::atomic<long>> pgid, const std::string &matchToken);
   /** Enable/restore exclusive layout for an EVDI virtual display. */
   bool enableExclusiveVirtualDisplay(const std::string &displayName);
   void restoreExclusiveVirtualDisplay();

@@ -394,7 +394,10 @@ namespace wl {
       }
 
       static void configuration_cancelled(void *data, zwlr_output_configuration_v1 *) {
-        static_cast<output_control_t *>(data)->apply_result = -1;
+        auto *control = static_cast<output_control_t *>(data);
+        if (control->apply_result == 0) {
+          control->apply_result = -1;
+        }
       }
 
       static inline const zwlr_output_mode_v1_listener mode_listener {

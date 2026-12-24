@@ -2282,6 +2282,14 @@ namespace confighttp {
       auto notices = plasma_hdr_notices(
         desktop_virtual_display, hdr, app["launch_mode"].get<std::string>()
       );
+      if (stream["hdr_mode"] == "hdr" && config::video.virtual_display_backend == "niri" &&
+          (desktop_virtual_display || virtual_display["enabled"].get<bool>())) {
+        const std::string notice = "niri native virtual displays capture SDR only (wlr-screencopy); this stream will use SDR.";
+        BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
+        notices.push_back(notice);
+        sdr.sdr_desktop = true;
+        hdr = false;
+      }
       if (hdr) {
         // A running app stays on the display it has, unless each client gets
         // its own. Inside a Gamescope session Hermes makes none.

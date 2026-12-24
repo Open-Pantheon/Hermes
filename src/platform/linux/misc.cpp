@@ -1705,6 +1705,9 @@ std::string get_local_ip_for_gateway() {
       return wl_display(hwdevice_type, display_name, config);
     }
     if (!VDISPLAY::getNiriOutputName(display_name).empty()) {
+      if (config.accepts_hdr()) {
+        BOOST_LOG(warning) << "niri native virtual display capture is SDR-only; streaming HDR request as SDR"sv;
+      }
       BOOST_LOG(info) << "Screencasting niri native virtual output with Wayland's protocol"sv;
       return wl_display(hwdevice_type, display_name, config);
     }

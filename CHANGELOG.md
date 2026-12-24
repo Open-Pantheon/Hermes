@@ -12,7 +12,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 ## [Unreleased]
 
 ### Added
-- Add `virtual_display_backend = niri` using native niri runtime virtual outputs over niri IPC with `wlr-output-management` modes and `wlr-screencopy` capture.
+- Add `virtual_display_backend = niri` using native niri runtime virtual outputs over niri IPC (`CreateVirtualOutput`, `CustomMode` modes) and SDR `wlr-screencopy` capture.
 - The Hestia documentation now includes the transport Research and QUIC
   validation pages.
 - Experimental browser sessions can receive media over WebTransport. A
