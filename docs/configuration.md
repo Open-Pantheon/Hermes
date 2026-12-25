@@ -1438,7 +1438,7 @@ launched app's new windows onto that output and removes the output when the sess
 It requires a niri build with the <code>CreateVirtualOutput</code>/<code>RemoveVirtualOutput</code>
 IPC requests (upstream until niri PR #4954 merges). Capture uses <code>wlr-screencopy</code> and
 is SDR only: HDR clients are switched to SDR with a client notice. Hermes records created
-outputs under its state directory and removes leftovers at next startup if it crashed.
+outputs under its state directory and removes leftovers at next startup if it crashed (retrying any removals that failed). It runs only in the host's main TTY niri session, not a nested niri instance.
 
     </td>
     </tr>

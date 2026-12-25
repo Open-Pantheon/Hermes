@@ -666,8 +666,10 @@ namespace VDISPLAY {
     static bool available() {
       // Probe CreateVirtualOutput itself rather than Version: niri builds
       // without the command fail request deserialization with "unknown
-      // variant", while a build with it validates dimensions before creating
-      // anything and answers with the out-of-range error below.
+      // variant". Only the TTY backend accepts CreateVirtualOutput (nested niri
+      // rejects it with a TTY-only message and always fails to create an
+      // output), so only its width-out-of-range validation error counts as
+      // supported.
       const nlohmann::json probe = nlohmann::json::parse(
         R"({"CreateVirtualOutput":{"width":0,"height":0,"refresh":0}})"
       );
@@ -676,9 +678,7 @@ namespace VDISPLAY {
         if (!reply || !reply->is_object()) continue;
         const auto it = reply->find("Err");
         if (it == reply->end() || !it->is_string()) continue;
-        const auto err = it->get<std::string>();
-        if (err.find("width out of range") != std::string::npos ||
-            err.find("virtual outputs are only supported") != std::string::npos) {
+        if (it->get<std::string>().find("width out of range") != std::string::npos) {
           return true;
         }
       }
@@ -699,12 +699,24 @@ namespace VDISPLAY {
       return it->get<std::string>();
     }
 
-    static void remove_output(const std::string &name) {
+    static bool remove_output(const std::string &name) {
       nlohmann::json body;
       body["output"] = name;
       nlohmann::json req;
       req["RemoveVirtualOutput"] = body;
-      request(req, 3000);
+      for (const auto &candidate : candidate_sockets()) {
+        const auto reply = request_on(candidate, req, 3000);
+        if (!reply || !reply->is_object()) continue;
+        if (reply->contains("Ok")) return true;
+        if (reply->contains("Err") && (*reply)["Err"].is_string()) {
+          const auto err = (*reply)["Err"].get<std::string>();
+          // Already gone is the desired end state for cleanup.
+          if (err.find("not found") != std::string::npos) return true;
+          BOOST_LOG(warning) << "[VDISPLAY/niri] Could not remove virtual output " << name << ": " << err;
+          return false;
+        }
+      }
+      return false;
     }
 
     static bool set_output_mode(const std::string &name, int width, int height, int refresh_mhz, int deadline_ms) {
@@ -7143,46 +7155,59 @@ namespace VDISPLAY {
     return base + "/niri-virtual-outputs";
   }
 
-  // Caller must hold vdisplay_mutex; niri IPC calls happen outside it where possible.
+  // Connector names still needing removal; guarded by vdisplay_mutex via the
+  // helpers' callers. A name is only dropped once niri confirms removal (or
+  // reports it is already gone).
+  static std::set<std::string> niri_recovery_outputs;
+
+  static bool valid_niri_virtual_connector_name(const std::string &name) {
+    if (name.rfind("Virtual-", 0) != 0 || name.size() <= 8) return false;
+    const auto suffix = name.substr(8);
+    return std::all_of(suffix.begin(), suffix.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+  }
+
+  // Caller must hold vdisplay_mutex.
   static void write_niri_recovery_state_locked() {
-    std::vector<std::string> names;
-    for (const auto &[guid, vdinfo] : virtual_displays) {
-      if (vdinfo.using_niri_headless && !vdinfo.connector_name.empty()) {
-        names.push_back(vdinfo.connector_name);
-      }
-    }
     const auto path = niri_recovery_state_file();
     if (path.empty()) return;
     std::error_code ec;
-    if (names.empty()) {
+    if (niri_recovery_outputs.empty()) {
       fs::remove(path, ec);
       return;
     }
     const auto tmp_path = path + ".tmp";
     {
       std::ofstream out(tmp_path, std::ios::trunc);
-      for (const auto &name : names) out << name << '\n';
+      for (const auto &name : niri_recovery_outputs) out << name << '\n';
     }
     fs::rename(tmp_path, path, ec);
   }
 
   static void cleanup_stale_niri_outputs_at_startup() {
+    // Caller holds vdisplay_mutex (openVDisplayDevice lock). Merge pending
+    // names from earlier runs with anything recorded on disk and retry each;
+    // failed removals stay in the state file for the next attempt.
+    std::set<std::string> candidates = niri_recovery_outputs;
+    niri_recovery_outputs.clear();
+
     const auto path = niri_recovery_state_file();
-    if (path.empty()) return;
-    std::ifstream in(path);
-    if (!in) return;
-    std::string name;
-    while (std::getline(in, name)) {
-      if (!name.empty() && name.back() == '\r') name.pop_back();
-      if (name.rfind("Virtual-", 0) != 0 || name.size() == 8) continue;
-      const auto suffix = name.substr(8);
-      if (!std::all_of(suffix.begin(), suffix.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
-      niri_vd::remove_output(name);
-      BOOST_LOG(info) << "[VDISPLAY/niri] Removed stale niri virtual output from a previous run: " << name;
+    if (!path.empty()) {
+      std::ifstream in(path);
+      std::string name;
+      while (std::getline(in, name)) {
+        if (!name.empty() && name.back() == '\r') name.pop_back();
+        if (valid_niri_virtual_connector_name(name)) candidates.insert(name);
+      }
     }
-    in.close();
-    std::error_code ec;
-    fs::remove(path, ec);
+
+    for (const auto &name : candidates) {
+      if (niri_vd::remove_output(name)) {
+        BOOST_LOG(info) << "[VDISPLAY/niri] Removed stale niri virtual output from a previous run: " << name;
+      } else {
+        niri_recovery_outputs.insert(name);
+      }
+    }
+    write_niri_recovery_state_locked();
   }
 
   DRIVER_STATUS openVDisplayDevice() {
@@ -7570,6 +7595,7 @@ namespace VDISPLAY {
       vdinfo.using_niri_headless = true;
       vdinfo.fps = static_cast<uint32_t>(rounded_fps_hz) * 1000u;
       virtual_displays[guid_str] = vdinfo;
+      niri_recovery_outputs.insert(vdinfo.connector_name);
       write_niri_recovery_state_locked();
 
       BOOST_LOG(info) << "[VDISPLAY] niri created native virtual output " << *output << " for " << display_name
@@ -7944,7 +7970,13 @@ namespace VDISPLAY {
       hyprland::remove_output(vdinfo.connector_name);
     }
     if (vdinfo.using_niri_headless) {
-      niri_vd::remove_output(vdinfo.connector_name);
+      if (niri_vd::remove_output(vdinfo.connector_name)) {
+        niri_recovery_outputs.erase(vdinfo.connector_name);
+      } else {
+        niri_recovery_outputs.insert(vdinfo.connector_name);
+        BOOST_LOG(warning) << "[VDISPLAY/niri] Keeping " << vdinfo.connector_name
+                           << " in niri recovery state because removal was not confirmed.";
+      }
     }
     hermes_kms::forget_secret(vdinfo.session_token.data(), sizeof(vdinfo.session_token));
     lock.unlock();
@@ -7990,7 +8022,7 @@ namespace VDISPLAY {
     std::unique_lock<std::mutex> lock(vdisplay_mutex);
 
     refresh_rate = normalize_refresh_rate(refresh_rate);
-    const int refresh_hz = (refresh_rate + 500) / 1000;
+    const int refresh_hz = refresh_rate / 1000;
 
     if (width <= 0 || height <= 0 || refresh_hz <= 0) {
       BOOST_LOG(error) << "[VDISPLAY] Refusing invalid virtual display mode "

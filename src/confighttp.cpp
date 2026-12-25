@@ -2279,17 +2279,11 @@ namespace confighttp {
                         << (monitor_lit ? "lit, so the stream is that monitor."sv : "not lit, so the launch makes a virtual display."sv);
         desktop_virtual_display = !monitor_lit;
       }
+      const bool niri_sdr = stream["hdr_mode"] == "hdr" && config::video.virtual_display_backend == "niri" &&
+                            !isolated && (desktop_virtual_display || virtual_display["enabled"].get<bool>());
       auto notices = plasma_hdr_notices(
-        desktop_virtual_display, hdr, app["launch_mode"].get<std::string>()
+        desktop_virtual_display, hdr && !niri_sdr, app["launch_mode"].get<std::string>()
       );
-      if (stream["hdr_mode"] == "hdr" && config::video.virtual_display_backend == "niri" &&
-          (desktop_virtual_display || virtual_display["enabled"].get<bool>())) {
-        const std::string notice = "niri native virtual displays capture SDR only (wlr-screencopy); this stream will use SDR.";
-        BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
-        notices.push_back(notice);
-        sdr.sdr_desktop = true;
-        hdr = false;
-      }
       if (hdr) {
         // A running app stays on the display it has, unless each client gets
         // its own. Inside a Gamescope session Hermes makes none.
@@ -2304,11 +2298,18 @@ namespace confighttp {
         }
         hdr = !hdr_notice::stream_is_sdr(sdr);
       }
+      if (niri_sdr) {
+        hdr = false;
+      }
       if (stream["hdr_mode"] == "hdr" && applied.is_object()) {
         applied["hdr"]["effective"] = hdr;
-        applied["hdr"]["source"] = sdr.app_is_sdr ? "app_forced" : sdr.sdr_desktop ? "private_desktop" : hdr ? "client" : sdr.evdi_display || sdr.hyprland_display ? "display_backend" : "isolated_session";
+        applied["hdr"]["source"] = sdr.app_is_sdr ? "app_forced" : sdr.sdr_desktop ? "private_desktop" : hdr ? "client" : (niri_sdr || sdr.evdi_display || sdr.hyprland_display) ? "display_backend" : "isolated_session";
       }
-      if (const auto notice = hdr_notice::reason(sdr); !notice.empty()) {
+      if (niri_sdr) {
+        const std::string notice = "niri native virtual displays capture SDR only (wlr-screencopy); this stream will use SDR.";
+        BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
+        notices.push_back(notice);
+      } else if (const auto notice = hdr_notice::reason(sdr); !notice.empty()) {
         BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
         notices.emplace_back(notice);
       }
