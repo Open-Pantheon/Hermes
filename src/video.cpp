@@ -48,6 +48,7 @@ extern "C" {
 #include "sync.h"
 #include "video.h"
 #include "video_encoder_retry.h"
+#include "video_frame_limiter.h"
 #include "video_rate_control.h"
 
 #ifdef HAVE_PYROWAVE
@@ -2805,12 +2806,10 @@ namespace video {
 
     // set max frame time based on client-requested target framerate.
     double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target * 1000 : std::max(config.encodingFramerate / 5, 10000);
-    auto max_frametime = std::chrono::nanoseconds(1000ms) * 1000 / minimum_fps_target;
-    auto encode_frame_threshold = std::chrono::nanoseconds(1000ms) * 1000 / config.encodingFramerate;
-    auto frame_variation_threshold = encode_frame_threshold / 4;
-    auto min_frame_diff = encode_frame_threshold - frame_variation_threshold;
-    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (minimum_fps_target / 2000) << "fps ("sv << max_frametime * 2 << ")"sv;
-    BOOST_LOG(info) << "Encoding Frame threshold: "sv << encode_frame_threshold;
+    const auto max_frametime = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::nanoseconds(1000ms) * 1000 / minimum_fps_target);
+    const auto encode_frame_period = std::chrono::nanoseconds(1000ms) * 1000 / config.encodingFramerate;
+    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (minimum_fps_target / 1000) << "fps ("sv << max_frametime << ")"sv;
+    BOOST_LOG(info) << "Encoding frame period: "sv << encode_frame_period;
 
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
@@ -2851,7 +2850,8 @@ namespace video {
       }
     }
 
-    std::chrono::steady_clock::time_point encode_frame_timestamp;
+    using limiter_t = frame_limiter_t<std::shared_ptr<platf::img_t>>;
+    limiter_t limiter {encode_frame_period};
     bool missing_frame_timestamp_warning_logged = false;
 
     while (true) {
@@ -2887,26 +2887,23 @@ namespace video {
       auto picture = encoder_run_t::picture_e::repeated;
 
       // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek()) {
-        if (auto img = images->pop(max_frametime)) {
-          frame_timestamp = img->frame_timestamp;
-          if (!frame_timestamp) {
-            if (!missing_frame_timestamp_warning_logged) {
-              BOOST_LOG(warning) << "Encoder received image without frame timestamp; substituting steady_clock::now()"sv;
-              missing_frame_timestamp_warning_logged = true;
-            }
-            frame_timestamp = std::chrono::steady_clock::now();
+      if (!requested_idr_frame || images->peek() || limiter.holding()) {
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<limiter_t::frame_t> arrived;
+        if (auto img = images->pop(requested_idr_frame ? 0ns : limiter.wait(now, max_frametime))) {
+          if (!img->frame_timestamp && !missing_frame_timestamp_warning_logged) {
+            BOOST_LOG(warning) << "Encoder received image without frame timestamp; substituting steady_clock::now()"sv;
+            missing_frame_timestamp_warning_logged = true;
           }
+          const auto captured = img->frame_timestamp.value_or(std::chrono::steady_clock::now());
+          arrived = limiter_t::frame_t {std::move(img), captured};
+        } else if (!images->running()) {
+          break;
+        }
 
-          auto current_timestamp = *frame_timestamp;
-          auto time_diff = current_timestamp - encode_frame_timestamp;
-
-          // If new frame comes in way too fast, just drop
-          if (time_diff < -frame_variation_threshold) {
-            continue;
-          }
-
-          const int converted = session->convert(*img);
+        // Newest picture first, but no more of them than the client asked for
+        if (auto frame = limiter.next(std::move(arrived), std::chrono::steady_clock::now(), requested_idr_frame)) {
+          const int converted = session->convert(*frame->picture);
           if (converted < 0) {
             BOOST_LOG(error) << "Could not convert image"sv;
             return run.worked_for();
@@ -2914,20 +2911,13 @@ namespace video {
 
           if (converted > 0) {
             // Not ready: encode the previous picture again, as on a timeout.
-            frame_timestamp.reset();
             picture = encoder_run_t::picture_e::late;
           } else {
             picture = encoder_run_t::picture_e::captured;
-            if (time_diff < frame_variation_threshold) {
-              *frame_timestamp = encode_frame_timestamp;
-            } else {
-              encode_frame_timestamp = current_timestamp;
-            }
-
-            encode_frame_timestamp += encode_frame_threshold;
+            frame_timestamp = frame->captured;
           }
-        } else if (!images->running()) {
-          break;
+        } else if (limiter.holding()) {
+          continue;
         }
       }
 
