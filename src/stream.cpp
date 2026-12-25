@@ -418,6 +418,7 @@ namespace stream {
       std::atomic<std::int64_t> last_loss_ms {0};
 
       int lowseq;
+      std::chrono::steady_clock::time_point last_frame_time;  ///< RTP time of the last frame, before conversion to 90 kHz.
       udp::endpoint peer;
 
       std::optional<crypto::cipher::gcm_t> cipher;
@@ -1952,6 +1953,18 @@ namespace stream {
         size_t ratecontrol_frame_packets_sent = 0;
         size_t ratecontrol_group_packets_sent = 0;
 
+        // RTP video timestamps use a 90 KHz clock and the frame_timestamp from when the frame was captured
+        // When a timestamp isn't available (duplicate frames), the timestamp from rate control is used instead.
+        // That can be later than the capture time of the frame after it, so keep the order in which they are sent.
+        using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
+        const bool frame_is_dupe = !packet->frame_timestamp;
+        const auto frame_time = std::max(
+          packet->frame_timestamp.value_or(ratecontrol_next_frame_start),
+          session->video.last_frame_time + std::chrono::ceil<std::chrono::nanoseconds>(rtp_tick {1})
+        );
+        session->video.last_frame_time = frame_time;
+        const uint32_t timestamp = std::chrono::round<rtp_tick>(frame_time - video_epoch).count();
+
         auto blockIndex = 0;
         bool sent_frame = false;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
@@ -1996,16 +2009,6 @@ namespace stream {
           };
 
           size_t next_shard_to_send = 0;
-
-          // RTP video timestamps use a 90 KHz clock and the frame_timestamp from when the frame was captured
-          // When a timestamp isn't available (duplicate frames), the timestamp from rate control is used instead.
-          bool frame_is_dupe = false;
-          if (!packet->frame_timestamp) {
-            packet->frame_timestamp = ratecontrol_next_frame_start;
-            frame_is_dupe = true;
-          }
-          using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
-          uint32_t timestamp = std::chrono::round<rtp_tick>(*packet->frame_timestamp - video_epoch).count();
 
           // set FEC info now that we know for sure what our percentage will be for this frame
           for (auto x = 0; x < shards.size(); ++x) {

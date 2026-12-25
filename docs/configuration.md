@@ -2042,7 +2042,7 @@ Legacy resolution and refresh-rate remapping rules.
     <tr>
         <td rowSpan={3}>Choices</td>
         <td>0</td>
-        <td>Use half the stream's FPS as the minimum target.</td>
+        <td>Use a fifth of the stream's FPS as the minimum target, but at least 10 FPS.</td>
     </tr>
     <tr>
         <td>1-1000</td>

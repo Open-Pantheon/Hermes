@@ -228,7 +228,7 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    0,  // minimum_fps_target (0 = framerate)
+    0,  // minimum_fps_target (0 = automatic)
 
     "1920x1080x60",  // fallback_mode
     false,  // isolated Display
