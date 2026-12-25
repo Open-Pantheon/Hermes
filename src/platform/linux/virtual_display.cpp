@@ -836,6 +836,8 @@ namespace VDISPLAY {
     constexpr uint32_t set_output_hdr_luminance = 1U << 2;
     constexpr uint32_t set_output_connected = 1U << 0;
     constexpr uint32_t set_output_owner_assigned = 1U << 1;
+    /// The EDID has the luminances of the request.
+    constexpr uint32_t set_output_has_hdr_luminance = 1U << 3;
     constexpr uint32_t device_role_session = 2U;
 
     struct version_t {
@@ -1525,17 +1527,21 @@ namespace VDISPLAY {
       return ::ioctl(device.fd, ioctl_get_identity, &device.identity) == 0;
     }
 
+    /**
+     * Once the output is set, `luminance` is what it has of it: nothing if the
+     * driver has no place for it, as on a card without HDR.
+     */
     static bool set_output(int fd, bool enabled, uint32_t width, uint32_t height, uint32_t refresh_hz,
                            uint64_t &session_id, bool log_failure = true, bool sdr_only = false,
-                           const std::optional<video::screen_luminance_t> &luminance = std::nullopt) {
+                           std::optional<video::screen_luminance_t> *luminance = nullptr) {
       set_output_t request {};
       request.enabled = enabled ? 1U : 0U;
       request.flags = enabled && sdr_only ? set_output_sdr_only : 0U;
-      if (enabled && !sdr_only && luminance) {
+      if (enabled && !sdr_only && luminance && *luminance) {
         request.flags |= set_output_hdr_luminance;
-        request.hdr_max_luminance = luminance->peak;
-        request.hdr_max_frame_average_luminance = luminance->frame_average;
-        request.hdr_min_luminance = luminance->min;
+        request.hdr_max_luminance = (*luminance)->peak;
+        request.hdr_max_frame_average_luminance = (*luminance)->frame_average;
+        request.hdr_min_luminance = (*luminance)->min;
       }
       request.width = width;
       request.height = height;
@@ -1555,16 +1561,25 @@ namespace VDISPLAY {
         BOOST_LOG(warning) << "[VDISPLAY/Hermes-KMS] Output enabled but result flags look incomplete: 0x"
                            << std::hex << request.result_flags << std::dec;
       }
+      if (luminance && !(request.result_flags & set_output_has_hdr_luminance)) {
+        luminance->reset();
+      }
       return true;
     }
 
-    static void log_luminance(const std::string &output, const video::screen_luminance_t &luminance) {
-      std::string limits = "peak " + std::to_string(luminance.peak);
-      if (luminance.frame_average) {
-        limits += ", frame average " + std::to_string(luminance.frame_average);
+    /** Say what became of the limits a client named for `output`. */
+    static void log_luminance(const std::string &output, const std::optional<video::screen_luminance_t> &luminance) {
+      if (!luminance) {
+        BOOST_LOG(info) << "[VDISPLAY/Hermes-KMS] The client said how bright its screen gets, but this Hermes-KMS "
+                           "cannot give that to an output; " << output << " has the driver's own limits.";
+        return;
       }
-      if (luminance.min) {
-        limits += std::format(", minimum {}", luminance.min / 10000.0);
+      std::string limits = "peak " + std::to_string(luminance->peak);
+      if (luminance->frame_average) {
+        limits += ", frame average " + std::to_string(luminance->frame_average);
+      }
+      if (luminance->min) {
+        limits += std::format(", minimum {}", luminance->min / 10000.0);
       }
       BOOST_LOG(info) << "[VDISPLAY/Hermes-KMS] " << output << " has the HDR limits of the client's screen: "
                       << limits << " cd/m²";
@@ -1701,7 +1716,7 @@ namespace VDISPLAY {
         bool enabled = false;
         for (unsigned int attempt = 0; attempt < 6; ++attempt) {
           if (set_output(device.fd, true, width, height, refresh_hz, candidate_session, false, sdr_only,
-                         device.luminance)) {
+                         &device.luminance)) {
             enabled = true;
             break;
           }
@@ -7346,13 +7361,13 @@ namespace VDISPLAY {
       if (parked_display && !isolated_session) {
         uint64_t parked_session = parked_display->session_id;
         const bool parked_sdr_only = sdr_only && parked_display->hermes_kms_sdr_only_supported;
-        const auto parked_luminance = parked_display->hermes_kms_luminance_supported ? luminance : std::nullopt;
+        auto parked_luminance = parked_display->hermes_kms_luminance_supported ? luminance : std::nullopt;
         bool mode_set = false;
         // The driver rate-limits output changes; like a fresh claim, a refusal
         // for that reason is worth a moment's patience.
         for (unsigned int attempt = 0; attempt < 6 && !mode_set; ++attempt) {
           mode_set = hermes_kms::set_output(parked_display->drm_fd, true, width, height, fps_hz,
-                                           parked_session, false, parked_sdr_only, parked_luminance);
+                                           parked_session, false, parked_sdr_only, &parked_luminance);
           if (!mode_set) {
             if (errno != EAGAIN) {
               break;
@@ -7497,13 +7512,8 @@ namespace VDISPLAY {
         BOOST_LOG(warning) << "[VDISPLAY/Hermes-KMS] The client asked for SDR, but this Hermes-KMS cannot "
                               "connect an output as SDR only (uapi 15); a compositor may still turn HDR on.";
       }
-      if (claimed || adopted) {
-        if (vdinfo.hermes_kms_luminance) {
-          hermes_kms::log_luminance(display_name, *vdinfo.hermes_kms_luminance);
-        } else if (luminance) {
-          BOOST_LOG(info) << "[VDISPLAY/Hermes-KMS] The client said how bright its screen gets, but this Hermes-KMS "
-                             "cannot give that to an output; " << display_name << " has the driver's own limits.";
-        }
+      if ((claimed || adopted) && luminance) {
+        hermes_kms::log_luminance(display_name, vdinfo.hermes_kms_luminance);
       }
       hermes_kms::forget_secret(session_token.data(), sizeof(session_token));
       hermes_kms::close_device(device);
@@ -7794,7 +7804,7 @@ namespace VDISPLAY {
           evdi.connect(vdinfo.handle, edid, edid_size, 0);
         } else if (vdinfo.using_hermes_kms && vdinfo.drm_fd >= 0) {
           if (!hermes_kms::set_output(vdinfo.drm_fd, true, width, height, refresh_hz, vdinfo.session_id,
-                                      true, vdinfo.hermes_kms_sdr_only, vdinfo.hermes_kms_luminance)) {
+                                      true, vdinfo.hermes_kms_sdr_only, &vdinfo.hermes_kms_luminance)) {
             return -1;
           }
           // The driver now scans out the new geometry, but the compositor still
@@ -8626,10 +8636,11 @@ namespace VDISPLAY {
         // request, including during the interval before Hermes joins KDE, and
         // another device of the same user with another screen.
         if (info.hermes_kms_sdr_only != sdr_only || info.hermes_kms_luminance != luminance) {
+          const bool named = luminance.has_value();
           bool updated = false;
           for (unsigned int attempt = 0; attempt < 6; ++attempt) {
             updated = hermes_kms::set_output(info.drm_fd, true, info.width, info.height, info.fps / 1000,
-                                             info.session_id, false, sdr_only, luminance);
+                                             info.session_id, false, sdr_only, &luminance);
             if (updated || errno != EAGAIN || attempt == 5) {
               break;
             }
@@ -8638,8 +8649,8 @@ namespace VDISPLAY {
           if (updated) {
             info.hermes_kms_sdr_only = sdr_only;
             info.hermes_kms_luminance = luminance;
-            if (luminance) {
-              hermes_kms::log_luminance(displayName, *luminance);
+            if (named) {
+              hermes_kms::log_luminance(displayName, luminance);
             }
           } else if (info.hermes_kms_sdr_only != sdr_only) {
             BOOST_LOG(error) << "[VDISPLAY/Hermes-KMS] Could not update color capabilities for " << displayName
