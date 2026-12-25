@@ -3132,7 +3132,8 @@ NVIDIA cards. NvFBC does not have native Wayland support and does not work with 
 Capture for wlroots based Wayland compositors via wlr-screencopy-unstable-v1. It is possible to capture
 virtual displays in e.g. Hyprland using this method. For Hermes-KMS virtual displays, `wlr` applies only to outputs on
 the host's own desktop (isolated sessions and detached desktops keep KMS/private-endpoint capture) and captures SDR only:
-HDR requests are streamed as SDR and Hermes logs a warning.
+HDR requests are reported as SDR in session prepare with a client notice and logged with a host warning (except with the
+Vulkan Video encoder, which uses a different capture path).
 
     </td>
     </tr>

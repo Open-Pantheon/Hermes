@@ -1649,6 +1649,11 @@ std::string get_local_ip_for_gateway() {
       // restart keeps resolving the shared Hermes-KMS output instead of
       // falling back to a physical monitor.
       for (auto &name : VDISPLAY::listHermesKmsDisplayNames()) {
+        // Isolated-session / private-seat outputs belong to their own compositor,
+        // not to the host desktop's shared display list.
+        if (!VDISPLAY::getHermesKmsSeatName(name).empty()) {
+          continue;
+        }
         if (std::find(names.begin(), names.end(), name) == names.end()) {
           names.emplace_back(std::move(name));
         }
