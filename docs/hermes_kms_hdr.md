@@ -58,12 +58,16 @@ these arguments of `/launch` and `/resume`:
 
 For an HDR stream, Hermes puts them in the EDID of its Hermes-KMS output, moved
 to the nearest value the driver accepts. The peak is required; the others may be
-missing. When another device resumes the session, the output gets the limits of
-that one, or the driver's own if it names none.
+missing. They win over limits set on the host, with the driver's option
+`hdr_reference_peak_nits` or in configfs; those are for clients that name none.
+
+When another device resumes the session, the output gets the limits of that one,
+or the driver's own if it names none. An isolated or Detached session belongs to
+the device that started it and keeps the limits it started with.
 
 This needs a Hermes-KMS with `HERMES_KMS_CAP_HDR_LUMINANCE`, which no release
-has yet. With an older one the output keeps the driver's limits, and the log
-says so. EVDI and Hyprland's outputs have no HDR.
+has yet, and HDR enabled on its card. Otherwise the output keeps the driver's
+limits, and the log says so. EVDI and Hyprland's outputs have no HDR.
 
 KWin takes the frame average as the "SDR brightness" of a monitor it has not
 seen before. For one it knows, the brightness set there stays.
