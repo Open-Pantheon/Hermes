@@ -1643,7 +1643,22 @@ std::string get_local_ip_for_gateway() {
 #endif
 #ifdef HERMES_BUILD_WAYLAND
     if (sources[source::WAYLAND]) {
-      return wl_display_names();
+      auto names = wl_display_names();
+      // Named virtual connectors do not appear in the host compositor's
+      // wl_output index list ("0", "1", ...). Include them so a capture
+      // restart keeps resolving the shared Hermes-KMS output instead of
+      // falling back to a physical monitor.
+      for (auto &name : VDISPLAY::listHermesKmsDisplayNames()) {
+        // Isolated-session / private-seat outputs belong to their own compositor,
+        // not to the host desktop's shared display list.
+        if (!VDISPLAY::getHermesKmsSeatName(name).empty()) {
+          continue;
+        }
+        if (std::find(names.begin(), names.end(), name) == names.end()) {
+          names.emplace_back(std::move(name));
+        }
+      }
+      return names;
     }
 #endif
 #ifdef HERMES_BUILD_DRM
@@ -1707,6 +1722,20 @@ std::string get_local_ip_for_gateway() {
 #endif
 #ifdef HERMES_BUILD_DRM
     if (VDISPLAY::isHermesKmsDisplay(display_name)) {
+#ifdef HERMES_BUILD_WAYLAND
+      // Isolated sessions (and detached desktops, which set private KWin
+      // endpoints above) run their own compositor on a private seat, so the
+      // host's Wayland socket cannot see their outputs. Limit wlr-screencopy
+      // to virtual outputs on the host's own desktop.
+      if (config::video.capture == "wlr" && sources[source::WAYLAND] &&
+          VDISPLAY::getHermesKmsSeatName(display_name).empty()) {
+        if (config.accepts_hdr()) {
+          BOOST_LOG(warning) << "wlr-screencopy capture of Hermes-KMS virtual display is SDR-only; streaming HDR content as SDR"sv;
+        }
+        BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with Wayland's protocol"sv;
+        return wl_display(hwdevice_type, display_name, config);
+      }
+#endif
       BOOST_LOG(info) << "Screencasting Hermes-KMS virtual display with KMS"sv;
       return kms_display(hwdevice_type, display_name, config);
     }

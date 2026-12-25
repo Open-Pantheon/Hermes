@@ -2279,8 +2279,9 @@ namespace confighttp {
                         << (monitor_lit ? "lit, so the stream is that monitor."sv : "not lit, so the launch makes a virtual display."sv);
         desktop_virtual_display = !monitor_lit;
       }
+      const bool wlr_sdr_capture = config::video.capture == "wlr" && config::video.encoder != "vulkan" && !isolated;
       auto notices = plasma_hdr_notices(
-        desktop_virtual_display, hdr, app["launch_mode"].get<std::string>()
+        desktop_virtual_display, hdr && !wlr_sdr_capture, app["launch_mode"].get<std::string>()
       );
       if (hdr) {
         // A running app stays on the display it has, unless each client gets
@@ -2296,11 +2297,20 @@ namespace confighttp {
         }
         hdr = !hdr_notice::stream_is_sdr(sdr);
       }
+      bool wlr_sdr_notice = false;
+      if (hdr && wlr_sdr_capture) {
+        hdr = false;
+        wlr_sdr_notice = true;
+      }
       if (stream["hdr_mode"] == "hdr" && applied.is_object()) {
         applied["hdr"]["effective"] = hdr;
-        applied["hdr"]["source"] = sdr.app_is_sdr ? "app_forced" : sdr.sdr_desktop ? "private_desktop" : hdr ? "client" : sdr.evdi_display || sdr.hyprland_display ? "display_backend" : "isolated_session";
+        applied["hdr"]["source"] = sdr.app_is_sdr ? "app_forced" : sdr.sdr_desktop ? "private_desktop" : hdr ? "client" : (wlr_sdr_notice || sdr.evdi_display || sdr.hyprland_display) ? "display_backend" : "isolated_session";
       }
-      if (const auto notice = hdr_notice::reason(sdr); !notice.empty()) {
+      if (wlr_sdr_notice) {
+        const std::string notice = "The stream is SDR: capture=wlr (wlr-screencopy) captures SDR only on this host.";
+        BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
+        notices.push_back(notice);
+      } else if (const auto notice = hdr_notice::reason(sdr); !notice.empty()) {
         BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
         notices.emplace_back(notice);
       }
