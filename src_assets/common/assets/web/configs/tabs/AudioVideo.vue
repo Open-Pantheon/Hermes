@@ -432,6 +432,7 @@ const validateFallbackMode = (event: Event) => {
         <select id="virtual_display_backend" class="form-select" v-model="config.virtual_display_backend">
           <option value="evdi">{{ $t('config.virtual_display_backend_evdi') }}</option>
           <option value="hermes_kms">{{ $t('config.virtual_display_backend_hermes_kms') }}</option>
+          <option value="niri">{{ $t('config.virtual_display_backend_niri') }}</option>
           <option value="none">{{ $t('config.virtual_display_backend_none') }}</option>
         </select>
         <div class="form-text">{{ $t('config.virtual_display_backend_desc') }}</div>

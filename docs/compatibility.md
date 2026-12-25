@@ -459,6 +459,15 @@ A zero-copy NVIDIA path is being explored in
 opt-in and labeled experimental for now, and is expected to become the default
 once it leaves that status.
 
+### niri native (experimental, opt-in)
+
+With `virtual_display_backend = niri` on a host niri session, Hermes creates runtime
+virtual outputs over niri's JSON IPC (`CreateVirtualOutput` / `RemoveVirtualOutput` /
+`Output` `CustomMode`) and captures them with `wlr-screencopy` (`wl_display`), so no
+virtual DRM driver is needed. Requires niri with runtime virtual output IPC support
+(niri PR #4954 until merged). Capture is SDR only. New app windows in the launch's
+process group are placed on the virtual output; pre-existing windows are left alone.
+
 ### Hermes-KMS (experimental, opt-in)
 
 A purpose-built DRM/KMS driver. The compositor owns the card and scans out the

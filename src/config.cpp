@@ -925,7 +925,7 @@ namespace config {
     string_f(vars, "encoder", video.encoder);
     string_f(vars, "adapter_name", video.adapter_name);
     string_f(vars, "output_name", video.output_name);
-    string_restricted_f(vars, "virtual_display_backend", video.virtual_display_backend, {"evdi"sv, "hermes_kms"sv, "none"sv, "headless"sv});
+    string_restricted_f(vars, "virtual_display_backend", video.virtual_display_backend, {"evdi"sv, "hermes_kms"sv, "none"sv, "headless"sv, "niri"sv});
     // The container image wrote "headless" for the wlroots-headless fallback
     // before there was a value for "this host has no virtual-display device".
     // It was never accepted, so those installs silently ran as EVDI and were

@@ -4063,7 +4063,7 @@ exec "$@"
           // physical monitor instead would hand the client the host desktop it
           // asked to be kept away from, so the launch fails here.
           if (!VDISPLAY::activateVirtualDisplayOutput(vdisplayName)) {
-            const char *backend_label = VDISPLAY::isHermesKmsDisplay(vdisplayName) ? "Hermes-KMS" : "EVDI";
+            const char *backend_label = VDISPLAY::isHermesKmsDisplay(vdisplayName) ? "Hermes-KMS" : (!VDISPLAY::getNiriOutputName(vdisplayName).empty() ? "niri" : "EVDI");
             if (VDISPLAY::graphicalSessionPresent() == false) {
               // This app joins the host's desktop (its layout is extend,
               // mirror, primary or exclusive), and nobody is logged into one.
@@ -4439,11 +4439,30 @@ exec "$@"
         }
       }
 
+      // Start niri placement BEFORE spawning so its initial window snapshot
+      // predates every window this app can open. pgid is published right after
+      // fork/exec so only processes in our group (or new windows matching the
+      // app token) are moved, never windows that were already open.
+      std::shared_ptr<std::atomic<long>> launch_pgid;
+      if (!this->display_name.empty()) {
+        const std::string niri_output = VDISPLAY::getNiriOutputName(this->display_name);
+        if (!niri_output.empty()) {
+          launch_pgid = std::make_shared<std::atomic<long>>(-1);
+          std::string first_arg = _app.cmd;
+          if (const auto space = first_arg.find_first_of(" \t"); space != std::string::npos) first_arg.resize(space);
+          if (const auto slash = first_arg.find_last_of('/'); slash != std::string::npos) first_arg.erase(0, slash + 1);
+          VDISPLAY::placeNiriWindowsOnVirtualDisplay(niri_output, launch_pgid, first_arg);
+        }
+      }
+
       BOOST_LOG(info) << "Executing: ["sv << launch_command << "] in ["sv << working_dir << ']';
       _process = platf::run_command(_app.elevated, true, launch_command, working_dir, _env, _pipe.get(), ec, &_process_group);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << launch_command << "]: System: "sv << ec.message();
         return -1;
+      }
+      if (launch_pgid && _process_group.native_handle()) {
+        launch_pgid->store(static_cast<long>(_process_group.native_handle()));
       }
     }
 
@@ -4451,12 +4470,14 @@ exec "$@"
       if (app_gamescope && _process.valid()) {
         gamescope_pids.push_back(static_cast<std::uint32_t>(_process.id()));
       }
-      // Install after spawning: exact PIDs are now known. The script visits
-      // existing windows too, so a fast launch cannot miss its placement.
-      if (!gamescope_pids.empty()) {
-        VDISPLAY::placeWindowsOnVirtualDisplay(this->display_name, {"gamescope"}, gamescope_pids);
-      } else if (place_steam) {
-        VDISPLAY::placeWindowsOnVirtualDisplay(this->display_name, {"steam"});
+      // niri placement already started before spawning; other backends install
+      // their placement after spawning now that PIDs are known.
+      if (VDISPLAY::getNiriOutputName(this->display_name).empty()) {
+        if (!gamescope_pids.empty()) {
+          VDISPLAY::placeWindowsOnVirtualDisplay(this->display_name, {"gamescope"}, gamescope_pids);
+        } else if (place_steam) {
+          VDISPLAY::placeWindowsOnVirtualDisplay(this->display_name, {"steam"});
+        }
       }
     }
 
