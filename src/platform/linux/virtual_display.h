@@ -22,6 +22,7 @@
 #include <sys/types.h>
 
 // local includes
+#include "src/screen_luminance.h"
 #include "src/uuid.h"
 #include "hermes_kms_color.h"
 #include "monitor_restore.h"
@@ -271,6 +272,9 @@ namespace VDISPLAY {
    * @param hdr Whether the client requested HDR. For an SDR stream, a
    *        Hermes-KMS output managed by the greeter or an isolated
    *        compositor is connected SDR-only when the driver supports it.
+   * @param screen What the client's screen shows of HDR. A Hermes-KMS output
+   *        connected for HDR gets these limits in its EDID, when the driver
+   *        supports it; otherwise it has the driver's own.
    * @return The name of the created virtual display, or empty string on failure.
    */
   std::string createVirtualDisplay(
@@ -283,7 +287,8 @@ namespace VDISPLAY {
     std::optional<uid_t> session_owner_uid = std::nullopt,
     virtual_display_layout_e layout = virtual_display_layout_e::extend,
     bool isolated_session = false,
-    bool hdr = false
+    bool hdr = false,
+    std::optional<video::screen_luminance_t> screen = std::nullopt
   );
 
   /**
@@ -1051,8 +1056,12 @@ namespace VDISPLAY {
   /// Whether the virtual displays Hermes makes here are ones without HDR.
   sdr_display_e sdrVirtualDisplay();
 
-  /** Match only the owned KDE virtual output to the connecting client's HDR request. */
-  bool configureVirtualDisplayHdr(const std::string &displayName, bool hdr);
+  /**
+   * Match only the owned KDE virtual output to the connecting client's HDR
+   * request. Any Hermes-KMS output also takes the limits of this client's
+   * screen, which may not be the one the output was made for.
+   */
+  bool configureVirtualDisplayHdr(const std::string &displayName, bool hdr, std::optional<video::screen_luminance_t> screen = std::nullopt);
 
   /** Activate a virtual output using the current session's display protocol. */
   bool activateVirtualDisplayOutput(const std::string &displayName);

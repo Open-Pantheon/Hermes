@@ -44,6 +44,34 @@ offer HDR. A new build uses automatic depth with HDR advertisement enabled.
 Local module options can override those defaults. The older EVDI backend
 provides SDR virtual displays.
 
+## The client's screen
+
+A virtual monitor tells the desktop how bright it gets, and the desktop and its
+games fit their picture to that. A client can say what its own screen shows, in
+these arguments of `/launch` and `/resume`:
+
+| Argument | Unit | |
+| --- | --- | --- |
+| `hdrMaxLuminance` | cd/m² | The brightest a small part of the picture may be |
+| `hdrMaxFrameAverageLuminance` | cd/m² | The brightest a whole picture may be |
+| `hdrMinLuminance` | 0.0001 cd/m² | The darkest |
+
+For an HDR stream, Hermes puts them in the EDID of its Hermes-KMS output, moved
+to the nearest value the driver accepts. The peak is required; the others may be
+missing. They win over limits set on the host, with the driver's option
+`hdr_reference_peak_nits` or in configfs; those are for clients that name none.
+
+When another device resumes the session, the output gets the limits of that one,
+or the driver's own if it names none. An isolated or Detached session belongs to
+the device that started it and keeps the limits it started with.
+
+This needs a Hermes-KMS with `HERMES_KMS_CAP_HDR_LUMINANCE`, which no release
+has yet, and HDR enabled on its card. Otherwise the output keeps the driver's
+limits, and the log says so. EVDI and Hyprland's outputs have no HDR.
+
+KWin takes the frame average as the "SDR brightness" of a monitor it has not
+seen before. For one it knows, the brightness set there stays.
+
 Gamescope asks for HDR when the client does, in an
 [isolated session](experimental-isolated-gamescope.md) and as a window on the
 desktop. On the desktop it takes effect when that window is on an output in HDR.
