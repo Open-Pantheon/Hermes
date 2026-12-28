@@ -754,6 +754,154 @@ namespace VDISPLAY {
     }
 
     /**
+     * @brief Register a new virtual output in Omarchy's per-monitor
+     * workspace blocks under the physical monitor's block, before any
+     * workspace switch can settle a monitor onto it.
+     *
+     * Omarchy's monitor-workspaces numbers workspaces globally in blocks of
+     * ten per monitor and assigns a block to a monitor identity the first
+     * time its assign() runs. For an output Hermes just created that is not
+     * the monitor event itself - a Hyprland config may suppress the stock
+     * reconciliation for streamed outputs - but the first workspace switch
+     * whose settle() reassigns it: assign() finds no cached block for the new
+     * identity and hands it the first free one. The virtual output then owns
+     * workspaces 31-40 (or 41-50, ...) while the physical monitor keeps 1-10,
+     * so Super+1..5 on the streamed output bring up empty workspaces and the
+     * bar shows the streamed output a different, empty set. Seeding the
+     * identity's cache entry here, at creation/pinning time, is what makes
+     * the sharing hold from that first settle: assign() finds the identity
+     * already blocked and uses it.
+     *
+     * Best effort and Omarchy-specific. The Lua reaches the stock module's
+     * identity->block cache (an upvalue of its local assign(), itself an
+     * upvalue of the stock workspace_id, behind any number of config-reload
+     * wrappers) by searching function upvalues breadth-first, sets every
+     * virtual-output identity in it to the physical monitor's block, seeds
+     * this output's identity, and rewrites the same assignments in Omarchy's
+     * workspace state file so the bar and the next session agree. On a
+     * Hyprland without Omarchy's module the require fails and this is a no-op:
+     * the Lua raises a HERMES_WORKSPACE_BLOCK_SKIPPED error rather than
+     * returning quietly, because Hyprland answers "ok" for a completed eval
+     * either way, and the caller must not log a registration that did not
+     * happen.
+     */
+    static void share_physical_workspace_block(const std::string &name) {
+      if (!safe_output_name(name)) {
+        BOOST_LOG(warning) << "[VDISPLAY] Refusing to register a Hyprland workspace block for an unsafe output name.";
+        return;
+      }
+      const std::string code = R"lua((function()
+  local target = ")lua" + name + R"lua("
+  local ok, ws = pcall(require, "default.hypr.monitor-workspaces")
+  if not ok or type(ws) ~= "table" then error("HERMES_WORKSPACE_BLOCK_SKIPPED: no Omarchy monitor-workspaces module") end
+  local function is_virtual(id)
+    return type(id) == "string" and (id:match("^HERMES%-HEADLESS%-") ~= nil or id:match("^HEADLESS%-") ~= nil)
+  end
+  local function identity_of(monitor)
+    local d = monitor.description or ""
+    return d ~= "" and d or monitor.name
+  end
+  local physical_name, physical_identity = nil, nil
+  local target_identity = target
+  for _, m in ipairs(hl.get_monitors()) do
+    if m.name == target then target_identity = identity_of(m) end
+    if not physical_name and not m.is_mirror and m.name ~= "FALLBACK" and not is_virtual(m.name) then
+      physical_name = m.name
+      physical_identity = identity_of(m)
+    end
+  end
+  if not physical_name then error("HERMES_WORKSPACE_BLOCK_SKIPPED: no physical monitor to share a workspace block with") end
+  local state_file = nil
+  local ok_paths, paths = pcall(require, "default.hypr.paths")
+  if ok_paths and paths and paths.state_home then
+    state_file = paths.state_home .. "/omarchy/monitors/workspaces"
+  end
+  local block = 0
+  local lines = {}
+  if state_file then
+    local f = io.open(state_file, "r")
+    if f then
+      for line in f:lines() do lines[#lines + 1] = line end
+      f:close()
+    end
+    for _, line in ipairs(lines) do
+      local b, conn, ident = line:match("^(%d+)\t([^\t]*)\t(.+)$")
+      if b and (conn == physical_name or ident == physical_identity) then
+        block = tonumber(b)
+        break
+      end
+    end
+  end
+  local seeded = false
+  if debug and debug.getupvalue then
+    local seen, queue = {}, { ws.workspace_id }
+    while #queue > 0 do
+      local fn = table.remove(queue, 1)
+      if type(fn) == "function" and not seen[fn] then
+        seen[fn] = true
+        local i = 1
+        while true do
+          local n, v = debug.getupvalue(fn, i)
+          if not n then break end
+          if n == "blocks" and type(v) == "table" then
+            for identity in pairs(v) do
+              if is_virtual(identity) then v[identity] = block end
+            end
+            v[target_identity] = block
+            seeded = true
+            break
+          elseif type(v) == "function" then
+            queue[#queue + 1] = v
+          end
+          i = i + 1
+        end
+      end
+    end
+  end
+  if state_file then
+    local out, seen, changed = {}, false, false
+    for _, line in ipairs(lines) do
+      local b, conn, ident = line:match("^(%d+)\t([^\t]*)\t(.+)$")
+      if b and is_virtual(ident) then
+        if ident == target_identity then
+          seen = true
+          conn = target
+        end
+        local newline = block .. "\t" .. conn .. "\t" .. ident
+        if newline ~= line then changed = true end
+        out[#out + 1] = newline
+      else
+        out[#out + 1] = line
+      end
+    end
+    if not seen then
+      out[#out + 1] = block .. "\t" .. target .. "\t" .. target_identity
+      changed = true
+    end
+    if changed then
+      local f = io.open(state_file, "w")
+      if f then
+        f:write(table.concat(out, "\n") .. "\n")
+        f:close()
+      end
+    end
+  end
+  if not seeded then error("HERMES_WORKSPACE_BLOCK_SKIPPED: Omarchy's workspace block cache was not found") end
+end)())lua";
+      const auto reply = request("/eval " + code);
+      if (reply && reply->find("HERMES_WORKSPACE_BLOCK_SKIPPED") != std::string::npos) {
+        BOOST_LOG(info) << "[VDISPLAY] Omarchy shared workspace block not registered for Hyprland output " << name << " (" << *reply << ").";
+        return;
+      }
+      if (!reply || reply->rfind("ok", 0) != 0) {
+        BOOST_LOG(info) << "[VDISPLAY] Hyprland did not take the Omarchy shared workspace block for " << name
+                        << (reply ? " (" + *reply + ")" : " (no reply from its socket)") << ".";
+        return;
+      }
+      BOOST_LOG(info) << "[VDISPLAY] Registered Hyprland output " << name << " under the physical monitor's workspace block.";
+    }
+
+    /**
      * @brief Pin the mode and scale of a headless output with a monitor rule,
      * so they survive Hyprland re-applying its rules.
      *
@@ -814,6 +962,7 @@ namespace VDISPLAY {
                            << (reply ? ": " + *reply : " (no reply from its socket).");
         return false;
       }
+      share_physical_workspace_block(name);
       BOOST_LOG(info) << "[VDISPLAY] Pinned Hyprland monitor rule '" << rule << "'";
       return true;
     }
@@ -7630,6 +7779,8 @@ namespace VDISPLAY {
       vdinfo.connector_name = *output;
       vdinfo.using_hyprland_headless = true;
       virtual_displays[guid_str] = vdinfo;
+
+      hyprland::share_physical_workspace_block(*output);
 
       BOOST_LOG(info) << "[VDISPLAY] Hyprland created headless output " << *output << " for " << display_name
                       << "; it renders on the primary GPU, so no virtual DRM device is involved.";
