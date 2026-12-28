@@ -41,6 +41,12 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   physical monitor) no longer resets streaming virtual outputs to
   1080p. Hermes notices the output was reset and restores the mode the
   client negotiated.
+- On Omarchy, a virtual output no longer gets a workspace block of its own
+  (31-40, 41-50, ...) the first time a workspace switch settles a monitor
+  onto it. Hermes now registers the new output under the physical monitor's
+  block when it creates and pins the output, so Super+1..5 and the bar show
+  one shared workspace set on the host monitor and every streamed output
+  from the first switch on.
 - Allow `capture = wlr` (`wlr-screencopy`) for Hermes-KMS virtual displays on the host's own desktop (SDR only) instead of forcing driver KMS capture, and keep their connector names resolvable across Wayland capture restarts.
 - Cancelling a start in Hestia no longer makes the next start fail with
   "Another client is still completing its RTSP handshake" for ten seconds.
