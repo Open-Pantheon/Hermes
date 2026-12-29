@@ -38,6 +38,7 @@ fixture=$(mktemp -d)
 host_pid=
 display_pid=
 pulse_pid=
+port_pid=
 host_id=0a7be626-c706-4081-9a8a-70b6bc129841
 http_port=48289
 status_port=48443
@@ -72,6 +73,10 @@ stop_host() {
 cleanup() {
     local status=$?
     stop_host
+    if [[ -n $port_pid ]]; then
+        kill "$port_pid" 2>/dev/null || true
+        wait "$port_pid" 2>/dev/null || true
+    fi
     if [[ -n $display_pid ]]; then
         kill "$display_pid" 2>/dev/null || true
         wait "$display_pid" 2>/dev/null || true
@@ -345,7 +350,9 @@ EOF
 wait_for_listener() {
     local log=$1
     local banner=$2
-    for _ in {1..80}; do
+    local tries=${3:-80}
+    local i
+    for ((i = 0; i < tries; i++)); do
         grep -Fq "$banner" "$log" && return
         kill -0 "$host_pid"
         sleep 0.1
@@ -375,6 +382,39 @@ run_status() {
     elif [[ -n $paired_media ]]; then
         run_media "$port"
     fi
+    stop_host
+}
+
+run_busy_port() {
+    local log="$fixture/host-busy.log"
+    local report
+    python3 -c '
+import socket, sys, time
+holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+holder.bind(("0.0.0.0", int(sys.argv[1])))
+print("held", flush=True)
+time.sleep(120)
+' "$status_port" > "$fixture/port-held" &
+    port_pid=$!
+    for _ in {1..100}; do
+        [[ -s $fixture/port-held ]] && break
+        kill -0 "$port_pid"
+        sleep 0.1
+    done
+    [[ -s $fixture/port-held ]]
+    start_host busy "$status_port"
+    wait_for_listener "$log" "Could not start Hestia WebTransport on UDP $status_port"
+    report=$(timeout 20s "$paired_status" "$client" "$host_id")
+    grep -Fq 'Hermes did not advertise a supported WebTransport endpoint' <<< "$report"
+
+    kill "$port_pid"
+    wait "$port_pid" 2>/dev/null || true
+    port_pid=
+    # The host retries every 30 seconds.
+    wait_for_listener "$log" "Hestia WebTransport status listening on UDP $status_port" 400
+    report=$(timeout 20s "$paired_status" "$client" "$host_id")
+    printf '%s\n' "$report"
+    grep -Fq 'Paired WebTransport status ready' <<< "$report"
     stop_host
 }
 
@@ -479,6 +519,7 @@ run_browser() {
 
 run_status enabled "$status_port" 'Paired WebTransport status ready'
 run_status disabled 0 'Paired GameStream status ready'
+run_busy_port
 if [[ ${HERMES_TEST_NATIVE_FAILOVER:-0} == 1 ]]; then
     test -x "$paired_media"
     run_status interrupted "$status_port" 'Paired WebTransport status ready'

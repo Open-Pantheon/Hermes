@@ -21,18 +21,25 @@ namespace webtransport {
 
   class listener_t {
   public:
-    listener_t(const char *bind_ip, std::uint16_t port, std::string_view cert, std::string_view key);
+    listener_t(std::string_view bind_ip, std::uint16_t port, std::string_view cert, std::string_view key);
     ~listener_t();
 
     listener_t(const listener_t &) = delete;
     listener_t &operator=(const listener_t &) = delete;
 
+    /// Start the listener again if it could not start or has stopped by itself.
+    /// Returns whether it started. Call on the same thread as start and stop.
+    bool refresh();
     void stop() noexcept;
 
     std::uint16_t port() const noexcept { return port_; }
     std::uint32_t status() const noexcept { return status_; }
 
   private:
+    std::string bind_ip_;
+    std::string cert_;
+    std::string key_;
+    std::uint16_t requested_port_ {};
     hestia_webtransport_handle *handle_ {};
     std::uint16_t port_ {};
     std::uint32_t status_ {};

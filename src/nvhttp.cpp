@@ -3095,6 +3095,9 @@ namespace nvhttp {
     while (!shutdown_event->view(30s)) {
       retry_pending_state_save();
 #ifdef HERMES_BUILD_WEBTRANSPORT
+      if (webtransport_listener.refresh()) {
+        BOOST_LOG(info) << "Hestia WebTransport status listening on UDP " << webtransport_listener.port();
+      }
       browser_listener.refresh();
 #endif
     }
