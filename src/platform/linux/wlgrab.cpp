@@ -109,7 +109,10 @@ namespace wl {
       // read. Outputs advertised from now on are listened to as they appear,
       // and this call is a no-op for the ones already covered.
       interface.listen_monitors();
-      display.roundtrip();
+      if (!display.roundtrip()) {
+        BOOST_LOG(error) << "Wayland roundtrip timed out before monitor geometry arrived; refusing to capture with an uninitialized viewport."sv;
+        return -1;
+      }
 
       // Capture buffers must be allocated on the GPU the compositor renders
       // with; ask it which one that is before the first frame is requested.
@@ -165,7 +168,10 @@ namespace wl {
           // this output to the client's mode, resetting it to 1080p. Restore
           // the rule before measuring the output for capture.
           VDISPLAY::ensureHyprlandOutputMode(display_name);
-          display.roundtrip();
+          if (!display.roundtrip()) {
+            BOOST_LOG(error) << "Wayland roundtrip timed out after restoring the Hyprland output mode; refusing to capture with stale geometry."sv;
+            return -1;
+          }
         }
         BOOST_LOG(info) << "Selected Wayland "sv << backend_label << " output " << connector;
       }
@@ -604,7 +610,7 @@ namespace platf {
     return wlr;
   }
 
-  std::vector<std::string> wl_display_names() {
+  std::vector<std::string> wl_display_names(std::chrono::milliseconds roundtrip_timeout) {
     std::vector<std::string> display_names;
 
     wl::display_t display;
@@ -615,7 +621,7 @@ namespace platf {
     wl::interface_t interface;
     interface.listen(display.registry());
 
-    display.roundtrip();
+    display.roundtrip(roundtrip_timeout);
 
     if (!interface[wl::interface_t::XDG_OUTPUT]) {
       BOOST_LOG(warning) << "Missing Wayland wire for xdg_output"sv;
@@ -631,7 +637,7 @@ namespace platf {
       monitor->listen(interface.output_manager);
     }
 
-    display.roundtrip();
+    display.roundtrip(roundtrip_timeout);
 
     BOOST_LOG(info) << "-------- Start of Wayland monitor list --------"sv;
 
