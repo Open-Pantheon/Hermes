@@ -138,7 +138,11 @@ namespace platf {
         }
         kwin::frame_t frame;
         for (;;) {
-          if (!connection->dispatch(std::chrono::milliseconds(0))) {
+          const bool connected = connection->dispatch(std::chrono::milliseconds(0));
+          if (connection->resized()) {
+            return capture_e::reinit;
+          }
+          if (!connected) {
             BOOST_LOG(::error) << "Private KWin capture: " << connection->error();
             return capture_e::error;
           }
@@ -149,6 +153,11 @@ namespace platf {
           }
           auto result = receiver->next(frame, std::chrono::milliseconds(100), error);
           if (result == kwin::frame_result_t::failed) {
+            // The stream can fail over a new size before the output tells it.
+            connection->dispatch(std::chrono::milliseconds(50));
+            if (connection->resized()) {
+              return capture_e::reinit;
+            }
             BOOST_LOG(::error) << "Private KWin capture: " << error;
             return capture_e::error;
           }
