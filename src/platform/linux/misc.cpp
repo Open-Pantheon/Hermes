@@ -1597,11 +1597,15 @@ std::string get_local_ip_for_gateway() {
 #endif
 
 #ifdef HERMES_BUILD_WAYLAND
-  std::vector<std::string> wl_display_names();
+  std::vector<std::string> wl_display_names(std::chrono::milliseconds roundtrip_timeout = std::chrono::seconds {1});
   std::shared_ptr<display_t> wl_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
 
   bool verify_wl() {
-    return window_system == window_system_e::WAYLAND && !wl_display_names().empty();
+    // Runs once at startup, when the compositor may still be slow to answer
+    // right after login. Give it a longer roundtrip limit than the default
+    // so a slow first reply doesn't permanently demote auto capture to
+    // KMS/X11 until Hermes restarts.
+    return window_system == window_system_e::WAYLAND && !wl_display_names(std::chrono::seconds {10}).empty();
   }
 #endif
 

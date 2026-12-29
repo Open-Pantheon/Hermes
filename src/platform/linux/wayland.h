@@ -278,8 +278,14 @@ namespace wl {
     int init(const char *display_name = nullptr);
     bool init_from_fd(int fd);
 
-    // Roundtrip with Wayland connection
-    void roundtrip();
+    // Roundtrip with Wayland connection, bounded by the timeout. An unbounded
+    // roundtrip during display creation/reinit can stall the capture thread
+    // indefinitely if the compositor is slow to reply, which then hangs
+    // session teardown until the 10 s watchdog in stream::session::join()
+    // traps the whole host. Returns false on timeout or a dead connection;
+    // callers that ignore the result simply see the incomplete state an
+    // unbounded roundtrip would have left behind anyway.
+    bool roundtrip(std::chrono::milliseconds timeout = std::chrono::seconds(1));
 
     // Wait up to the timeout to read and dispatch new events. Returns false on
     // a timeout and on a dead connection; connection_error() tells the two apart.
