@@ -221,8 +221,32 @@ namespace wl {
     return static_cast<bool>(display_internal);
   }
 
-  void display_t::roundtrip() {
-    wl_display_roundtrip(display_internal.get());
+  bool display_t::roundtrip(std::chrono::milliseconds timeout) {
+    static const struct wl_callback_listener listener = {
+      .done = [](void *data, wl_callback *, uint32_t) {
+        *static_cast<bool *>(data) = true;
+      }
+    };
+
+    bool done = false;
+    auto *callback = wl_display_sync(display_internal.get());
+    if (!callback) {
+      return false;
+    }
+    wl_callback_add_listener(callback, &listener, &done);
+    wl_display_flush(display_internal.get());
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!done) {
+      auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+      if (remaining <= std::chrono::milliseconds(0) || !dispatch(remaining)) {
+        break;
+      }
+    }
+
+    wl_callback_destroy(callback);
+    return done;
   }
 
   /**
