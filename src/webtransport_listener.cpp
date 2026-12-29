@@ -83,14 +83,20 @@ namespace webtransport {
     }
   }
 
-  listener_t::listener_t(const char *bind_ip, std::uint16_t port, std::string_view cert, std::string_view key) {
-    if (port == 0) {
-      return;
+  listener_t::listener_t(std::string_view bind_ip, std::uint16_t port, std::string_view cert, std::string_view key):
+      bind_ip_ {bind_ip}, cert_ {cert}, key_ {key}, requested_port_ {port} {
+    refresh();
+  }
+
+  bool listener_t::refresh() {
+    if (requested_port_ == 0 || (handle_ && active_port.load() != 0)) {
+      return false;
     }
+    stop();
     const hestia_webtransport_options options {
-      bind_ip, port,
-      reinterpret_cast<const std::uint8_t *>(cert.data()), cert.size(),
-      reinterpret_cast<const std::uint8_t *>(key.data()), key.size(),
+      bind_ip_.c_str(), requested_port_,
+      reinterpret_cast<const std::uint8_t *>(cert_.data()), cert_.size(),
+      reinterpret_cast<const std::uint8_t *>(key_.data()), key_.size(),
       authorize,
     };
     status_ = hestia_webtransport_start(&options, &handle_, &port_);
@@ -100,6 +106,7 @@ namespace webtransport {
       ++listener_generation;
       active_port.store(port_);
     }
+    return status_ == HESTIA_WEBTRANSPORT_OK;
   }
 
   listener_t::~listener_t() {
@@ -218,7 +225,16 @@ namespace webtransport {
     static_assert(HESTIA_WEBTRANSPORT_MEDIA_TICKET_BYTES == std::tuple_size_v<decltype(offer->ticket_)>);
     {
       const std::lock_guard lock {listener_mutex};
-      if (!active_handle || hestia_webtransport_prepare_media(active_handle, der.data(), der.size(), &ticket, &offer->source_) != HESTIA_WEBTRANSPORT_OK) {
+      if (!active_handle) {
+        return {};
+      }
+      const auto status = hestia_webtransport_prepare_media(active_handle, der.data(), der.size(), &ticket, &offer->source_);
+      if (status == HESTIA_WEBTRANSPORT_MEDIA_SOURCE_CLOSED) {
+        // The listener stopped by itself. Withdraw its port until refresh() restarts it.
+        const auto port = active_port.exchange(0);
+        BOOST_LOG(warning) << "Hestia WebTransport on UDP " << port << " stopped unexpectedly";
+      }
+      if (status != HESTIA_WEBTRANSPORT_OK) {
         return {};
       }
       offer->port_ = active_port.load();

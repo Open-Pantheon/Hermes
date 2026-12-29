@@ -293,11 +293,13 @@ jobs:
           enabled=true
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
              git diff --quiet "$BASE" HEAD -- \
-               .github/workflows/build.yml mcpp/host \
+               .github/workflows/build.yml mcpp/build-support mcpp/host \
                scripts/tests/hestia-webtransport-host.sh \
                'scripts/prepare-mcpp-*.sh' 'src/*webtransport*' \
                src/config.cpp src/config.h src/confighttp.cpp src/nvhttp.cpp \
-               src/stream.cpp src/video.cpp src/audio.cpp; then
+               src/stream.cpp src/video.cpp src/audio.cpp \
+               'src/crypto.*' 'src/input.*' 'src/network.*' 'src/rtsp.*' \
+               src/nvhttp.h src/paired_client_registry.h src/platform/common.h; then
             enabled=false
           fi
           echo "enabled=$enabled" >> "$GITHUB_OUTPUT"

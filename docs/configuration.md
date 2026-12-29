@@ -2168,7 +2168,8 @@ or an explicitly requested media mirror.
 
 Only paired HTTPS capability requests on a permitted route receive the bound
 port. The GameStream ports keep serving existing clients. Hermes does not add
-this experimental port to its UPnP mappings.
+this experimental port to its UPnP mappings. If the port is in use when Hermes
+starts, it tries again every 30 seconds.
 
 
 ### hestia_browser_webtransport_port
@@ -2191,7 +2192,9 @@ keys in hex. Each key has 130 hexadecimal characters and begins with
 
 Hermes generates a dedicated 24-hour P-256 certificate in memory and renews
 it after 12 hours. Renewal stops the existing browser listener and rebinds
-the configured port with a fresh certificate. Native paired connections use
+the configured port with a fresh certificate, which ends the browser streams
+on it. While one is running, Hermes waits for it to finish and renews at the
+latest an hour before the certificate expires. Native paired connections use
 their existing listener.
 
 An authenticated web UI session can GET `/api/hestia/v1/browser/endpoint`
