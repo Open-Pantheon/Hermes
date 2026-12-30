@@ -41,6 +41,7 @@ depends=(
 
 makedepends=(
   'base-devel'
+  'cargo'
   'git'
   'git-lfs'
   'glslang'
@@ -131,6 +132,7 @@ prepare() {
     _mcpp_environment
     scripts/prepare-mcpp-ci.sh
     scripts/prepare-mcpp-linux-sdk.sh
+    scripts/build-hestia-webtransport.sh --fetch "${srcdir}/hermes-hestia-webtransport"
     bun install --cwd src_assets/common/assets/web --frozen-lockfile
 }
 
@@ -146,8 +148,13 @@ build() {
     export HERMES_MCPP_PYROWAVE_PREFIX="${sdk}/install"
     export HERMES_MCPP_PYROWAVE_RUNPATH=/usr/lib/hermes
 
+    local webtransport="${srcdir}/hermes-hestia-webtransport"
+    scripts/build-hestia-webtransport.sh "${webtransport}"
+    export HERMES_MCPP_WEBTRANSPORT_ARCHIVE="${webtransport}/install/lib/libhestia_webtransport.a"
+    export HERMES_MCPP_WEBTRANSPORT_HEADERS="${webtransport}/install/include"
+
     # Release and CI packages require CUDA. A local build uses the SDK if present.
-    local features=kwin,package-assets,pyrowave,tray,xtest
+    local features=kwin,package-assets,pyrowave,tray,webtransport,xtest
     local cuda_prefix="${HERMES_MCPP_CUDA_PREFIX:-}" nvcc
     if [[ -z ${cuda_prefix} ]]; then
       if nvcc="$(command -v nvcc)"; then
@@ -192,7 +199,8 @@ package() {
         --result "${srcdir}/mcpp-results/host/result.json" \
         --result "${srcdir}/mcpp-results/tray/result.json" \
         --result "${srcdir}/mcpp-results/tools/result.json" \
-        --pyrowave-prefix "${srcdir}/hermes-pyrowave-sdk/install" --libdir lib --tray
+        --pyrowave-prefix "${srcdir}/hermes-pyrowave-sdk/install" \
+        --webtransport-prefix "${srcdir}/hermes-hestia-webtransport/install" --libdir lib --tray
       cp -a "${staging}/payload/." "${pkgdir}/"
     )
 }

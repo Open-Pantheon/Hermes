@@ -11,6 +11,8 @@ unsafe=$(find "$libdir" -type f \( ! -user root -o -perm /022 \) -print)
 readelf -d "$binary" | grep -F 'Shared library: [libpyrowave-shared.so.0]'
 runpath=$(readelf -d "$binary" | sed -n 's/.*(RUNPATH).*\[\(.*\)\].*/\1/p')
 [[ $runpath == "$libdir" ]]
+# Every package can offer Hestia the WebTransport route.
+grep -aFq hestiaWebTransportTicket "$binary"
 caps=$(getcap "$binary")
 for cap in cap_sys_admin cap_mknod cap_sys_chroot; do
   [[ $caps == *"$cap"* ]]
