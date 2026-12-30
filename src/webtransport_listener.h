@@ -56,6 +56,8 @@ namespace webtransport {
     const std::string &browser_websocket_url() const noexcept { return browser_websocket_url_; }
     std::uint16_t port() const noexcept { return port_; }
     bool active() const noexcept { return active_.load(std::memory_order_relaxed); }
+    /// Whether a client took this offer and still gets media from it.
+    bool playing() const noexcept;
     bool take_keyframe_request() const noexcept;
     void log_sender_stats(std::uint32_t launch_id) const;
 
@@ -66,7 +68,8 @@ namespace webtransport {
     void close_gamepad() noexcept;
 
     enum class track_e { video, opus };
-    void submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
+    /// @return Whether the sender took the payload.
+    bool submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
                 std::span<const std::uint8_t> payload, std::shared_ptr<void> owner) const noexcept;
 
   private:

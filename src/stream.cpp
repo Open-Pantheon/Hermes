@@ -54,6 +54,7 @@ extern "C" {
 #include "video_loss_monitor.h"
 #ifdef HERMES_BUILD_WEBTRANSPORT
   #include "webtransport_listener.h"
+  #include "webtransport_pause.h"
 #endif
 
 import hermes.client_link_monitor;
@@ -514,6 +515,7 @@ namespace stream {
     std::uint32_t media_video_sequence {};
     std::optional<std::uint64_t> media_video_timestamp_us;
     std::uint32_t media_audio_sequence {};
+    media_pause_t media_pause;
 #endif
     std::chrono::system_clock::time_point connected_at;
     // The end timestamps are protected by termination_stats_mutex.
@@ -534,6 +536,13 @@ namespace stream {
 #ifdef HERMES_BUILD_WEBTRANSPORT
   static void apply_webtransport_keyframe_request(session_t &session) {
     if (const auto &offer = session.media_offer; offer && offer->take_keyframe_request()) {
+      session.video.idr_events->raise(true);
+    }
+  }
+
+  /// GameStream sends these tracks again unless they are in the mask.
+  static void set_media_pause(session_t &session, std::uint8_t tracks) {
+    if (session.media_pause.set(tracks)) {
       session.video.idr_events->raise(true);
     }
   }
@@ -1252,6 +1261,19 @@ namespace stream {
       }
     });
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    server->map(media_pause_type, [](session_t *session, const std::string_view &payload) {
+      const auto &offer = session->media_offer;
+      if (payload.empty() || !offer || session->config.controlProtocolType != 13) {
+        return;
+      }
+      // Until a client gets media from the offer, GameStream is all it has.
+      const std::uint8_t tracks = offer->playing() ? payload.front() : 0;
+      BOOST_LOG(debug) << "Client ["sv << session->device_name << "] paused GameStream tracks: "sv << static_cast<int>(tracks);
+      set_media_pause(*session, tracks);
+    });
+#endif
+
     server->map(packetTypes[IDX_START_A], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_START_A]"sv;
     });
@@ -1829,7 +1851,9 @@ namespace stream {
       apply_webtransport_keyframe_request(*session);
       std::shared_ptr<video::packet_raw_t> retained_packet;
       std::shared_ptr<std::vector<std::uint8_t>> retained_replacements;
-      if (const auto &offer = session->media_offer; offer && offer->active()) {
+      const auto &offer = session->media_offer;
+      bool submitted = false;
+      if (offer && offer->active()) {
         const auto sequence = session->media_video_sequence++;
         try {
           // Retain the encoder allocation for both senders. When the existing
@@ -1849,11 +1873,22 @@ namespace stream {
             timestamp = std::max(timestamp, *session->media_video_timestamp_us + 1);
           }
           session->media_video_timestamp_us = timestamp;
-          offer->submit(webtransport::media_offer_t::track_e::video, sequence, timestamp,
-                        {reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size()}, std::move(owner));
+          submitted = offer->submit(webtransport::media_offer_t::track_e::video, sequence, timestamp,
+                                    {reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size()}, std::move(owner));
         } catch (const std::bad_alloc &) {
           // An optional handoff cannot interrupt the existing RTP sender.
         }
+      }
+      if (offer && !offer->active()) {
+        set_media_pause(*session, 0);
+      }
+      // Before any packet number or encryption counter moves.
+      if (session->media_pause.hold_video(packet->is_idr())) {
+        if (submitted) {
+          session->video.frames_sent.fetch_add(1, std::memory_order_relaxed);
+          session->video.bytes_sent.fetch_add(payload.size(), std::memory_order_relaxed);
+        }
+        continue;
       }
 #endif
 
@@ -2193,7 +2228,8 @@ namespace stream {
       auto *packet_data = &packet->data;
 #ifdef HERMES_BUILD_WEBTRANSPORT
       std::shared_ptr<audio::buffer_t> retained_audio;
-      if (const auto &offer = session->media_offer; offer && offer->active()) {
+      const auto &offer = session->media_offer;
+      if (offer && offer->active()) {
         const auto sequence = session->media_audio_sequence++;
         try {
           retained_audio = std::make_shared<audio::buffer_t>(std::move(packet->data));
@@ -2204,6 +2240,12 @@ namespace stream {
         } catch (const std::bad_alloc &) {
           // An optional handoff cannot interrupt the existing RTP sender.
         }
+      }
+      if (offer && !offer->active()) {
+        set_media_pause(*session, 0);
+      }
+      if (session->media_pause.hold_audio()) {
+        continue;
       }
 #endif
 

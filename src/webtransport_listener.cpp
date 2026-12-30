@@ -172,6 +172,12 @@ namespace webtransport {
     return util::hex_vec(ticket_, true);
   }
 
+  bool media_offer_t::playing() const noexcept {
+    hestia_webtransport_media_sender_stats stats {};
+    return active() && hestia_webtransport_get_sender_stats(source_, &stats) == HESTIA_WEBTRANSPORT_OK &&
+           (stats.video.submitted || stats.opus.submitted);
+  }
+
   bool media_offer_t::take_keyframe_request() const noexcept {
     return hestia_webtransport_take_keyframe_request(source_) != 0;
   }
@@ -220,11 +226,11 @@ namespace webtransport {
     log_track("opus", stats.opus);
   }
 
-  void media_offer_t::submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
+  bool media_offer_t::submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
                              std::span<const std::uint8_t> payload, std::shared_ptr<void> owner) const noexcept {
     auto *context = new (std::nothrow) std::shared_ptr<void>(std::move(owner));
     if (!context) {
-      return;
+      return false;
     }
     const hestia_webtransport_media_buffer buffer {payload.data(), payload.size(), context, release_payload};
     const auto kind = track == track_e::video ? HESTIA_WEBTRANSPORT_VIDEO : HESTIA_WEBTRANSPORT_OPUS;
@@ -235,6 +241,7 @@ namespace webtransport {
         active_.store(false, std::memory_order_relaxed);
       }
     }
+    return status == HESTIA_WEBTRANSPORT_OK;
   }
 
   std::shared_ptr<media_offer_t> prepare_media(const crypto::p_named_cert_t &verified, const boost::asio::ip::address &peer) {

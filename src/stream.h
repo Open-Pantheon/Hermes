@@ -101,7 +101,8 @@ namespace stream {
     struct video_traffic_t {
       std::uint32_t id;
       std::string client_name;
-      /// Video datagram payload accepted by the socket, including FEC.
+      /// Video datagram payload accepted by the socket, including FEC. While the
+      /// client pauses GameStream, the pictures sent over WebTransport instead.
       std::uint64_t bytes_sent;
       std::string client_id;
       std::int64_t connected_at_ms;

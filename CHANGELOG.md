@@ -18,7 +18,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   separate TLS WebSocket listener can be enabled for browser fallback.
 - The Arch, Ubuntu and Fedora packages contain the experimental WebTransport
   route for Hestia. It is off by default and has its own switch, port and state
-  in the Network settings.
+  in the Network settings. While it plays, Hestia can pause the GameStream copy
+  of the stream, which halves the traffic.
 - RTSP OPTIONS advertises support for opening the next connection early so
   compatible Hestia clients can reduce stream startup time on higher-RTT routes.
 - On Hyprland, clients that connect at the same time can each get an output of

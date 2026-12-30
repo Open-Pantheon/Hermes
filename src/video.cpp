@@ -2813,6 +2813,11 @@ namespace video {
     return session;
   }
 
+  std::chrono::nanoseconds longest_frame_gap(int encoding_framerate) {
+    const double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target * 1000 : std::max(encoding_framerate / 5, 10000);
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::nanoseconds(1000ms) * 1000 / minimum_fps_target);
+  }
+
   /**
    * @brief Encode one display until it, the session or the encoder stops.
    * @return How long it had worked when the encoder failed (zero when it could
@@ -2856,10 +2861,9 @@ namespace video {
     });
 
     // set max frame time based on client-requested target framerate.
-    double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target * 1000 : std::max(config.encodingFramerate / 5, 10000);
-    const auto max_frametime = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::nanoseconds(1000ms) * 1000 / minimum_fps_target);
+    const auto max_frametime = longest_frame_gap(config.encodingFramerate);
     const auto encode_frame_period = std::chrono::nanoseconds(1000ms) * 1000 / config.encodingFramerate;
-    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (minimum_fps_target / 1000) << "fps ("sv << max_frametime << ")"sv;
+    BOOST_LOG(info) << "Minimum FPS target set to ~"sv << (1e9 / max_frametime.count()) << "fps ("sv << max_frametime << ")"sv;
     BOOST_LOG(info) << "Encoding frame period: "sv << encode_frame_period;
 
     auto shutdown_event = mail->event<bool>(mail::shutdown);

@@ -1892,11 +1892,14 @@ namespace nvhttp {
     }
   }
 
-  static void write_webtransport_media_offer(pt::ptree &tree, const std::shared_ptr<webtransport::media_offer_t> &offer) {
-    if (offer) {
+  static void write_webtransport_media_offer(pt::ptree &tree, const rtsp_stream::launch_session_t &session) {
+    if (const auto &offer = session.media_offer) {
       if (offer->browser_certificate_sha256().empty()) {
         tree.put("root.hestiaWebTransportPort", offer->port());
         tree.put("root.hestiaWebTransportTicket", offer->ticket());
+        // Hestia may pause the GameStream copy. It has to know how far apart
+        // pictures can be, or a still screen looks like a dead route.
+        tree.put("root.hestiaWebTransportPause", std::chrono::ceil<std::chrono::milliseconds>(video::longest_frame_gap(session.fps)).count());
       } else {
         tree.put("root.hestiaBrowserWebTransportPort", offer->port());
         tree.put("root.hestiaBrowserWebTransportTicket", offer->ticket());
@@ -2445,7 +2448,7 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
 #ifdef HERMES_BUILD_WEBTRANSPORT
-    write_webtransport_media_offer(tree, launch_session->media_offer);
+    write_webtransport_media_offer(tree, *launch_session);
 #endif
     tree.put(
       "root.sessionUrl0",
@@ -2701,7 +2704,7 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
 #ifdef HERMES_BUILD_WEBTRANSPORT
-    write_webtransport_media_offer(tree, launch_session->media_offer);
+    write_webtransport_media_offer(tree, *launch_session);
 #endif
     tree.put(
       "root.sessionUrl0",
