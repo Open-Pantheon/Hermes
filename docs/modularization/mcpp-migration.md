@@ -231,8 +231,12 @@ keep_result() {
   cp -- "$result" "$(dirname -- "$result")/resolution.json" "target/mcpp-results/$1/"
 }
 
+scripts/build-hestia-webtransport.sh
+export HERMES_MCPP_WEBTRANSPORT_ARCHIVE="$PWD/target/hestia-webtransport/install/lib/libhestia_webtransport.a"
+export HERMES_MCPP_WEBTRANSPORT_HEADERS="$PWD/target/hestia-webtransport/install/include"
+
 mcpp build --offline --release -p hermes-host \
-  --features cuda,kwin,package-assets,xtest,pyrowave,tray
+  --features cuda,kwin,package-assets,xtest,pyrowave,tray,webtransport
 keep_result host
 mcpp build --offline --release -p hermes-tray
 keep_result tray

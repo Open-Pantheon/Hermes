@@ -44,34 +44,34 @@ browser-targeted WebAssembly.
 
 ### Experimental Hestia WebTransport
 
-The Linux host's optional WebTransport feature links the Hestia Rust adapter.
-From a Hestia checkout containing the current browser WebTransport ABI,
-build the archive using the transport crate's lockfile.
+The Linux host's optional `webtransport` feature links the Hestia Rust adapter.
+The Arch, Ubuntu and Fedora packages include it. The listener stays off until
+it is switched on.
+
+`scripts/build-hestia-webtransport.sh` fetches the pinned Hestia commit and
+builds the static library with the
+[WebSocket fallback](configuration.md#hestia_browser_websocket_url). It needs
+Git, jq, a C compiler and Rust 1.95 or later. Call it with `--fetch` first to
+download the sources and crates for a later build without network access.
+
+Use the local toolchain from the standard build.
 
 ~~~bash
-hestia_src="$(realpath /path/to/Hestia)"
-cargo rustc --locked --release \
-  --manifest-path "$hestia_src/crates/hestia-webtransport/Cargo.toml" \
-  --features hermes-abi --lib --crate-type staticlib
-~~~
-
-Add `browser-websocket` to Cargo's feature list to build the experimental
-[WebSocket fallback](configuration.md#hestia_browser_websocket_url).
-
-From Hermes, use the local toolchain from the standard build. If Cargo uses a
-custom target directory, point the archive variable at that directory's
-release archive.
-
-~~~bash
+scripts/build-hestia-webtransport.sh
+adapter="$PWD/target/hestia-webtransport/install"
 MCPP_HOME="$PWD/.mcpp/local-home" MCPP_TOOLCHAIN="path:$PWD/.toolchain" \
-  HERMES_MCPP_WEBTRANSPORT_ARCHIVE="$hestia_src/crates/hestia-webtransport/target/release/libhestia_webtransport.a" \
-  HERMES_MCPP_WEBTRANSPORT_HEADERS="$hestia_src/crates/hestia-webtransport/include" \
+  HERMES_MCPP_WEBTRANSPORT_ARCHIVE="$adapter/lib/libhestia_webtransport.a" \
+  HERMES_MCPP_WEBTRANSPORT_HEADERS="$adapter/include" \
   mcpp build --offline --release -p hermes-host --features web-assets,webtransport
 ~~~
 
-The Arch CI test job builds the pinned Hestia adapter with the WebSocket
-fallback enabled and links a Hermes executable when transport source or build
-inputs change. It checks the resulting executable with `hermes --version`.
+The license texts of the linked Rust crates are in
+`share/licenses/hestia-webtransport` below the same directory. Package staging
+copies them to `/usr/share/licenses/hermes/hestia-webtransport`.
+
+The Arch CI test job links a host with this adapter when transport source or
+build inputs change. It checks paired status and live media with the test
+programs from the same Hestia commit.
 
 Set [hestia_webtransport_port](configuration.md#hestia_webtransport_port)
 to enable the listener at runtime. The host advertises the port over paired
