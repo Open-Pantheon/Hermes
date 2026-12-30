@@ -15,6 +15,8 @@
  * rather than one missing banner.
  */
 
+import { configFlagEnabled } from './configValues'
+import type { DeviceAccess } from './portForwarding'
 import { hermesDocs } from './links'
 
 interface HostWarning {
@@ -39,9 +41,10 @@ function asArray(value: unknown): unknown[] {
 
 /**
  * @param {object|null} config The `/api/config` response.
+ * @param {object|null} devices How many paired devices may connect from the internet, or null when unknown.
  * @returns {Array<{id: string, level: 'warning'|'danger', title: string, message: string, href: string, action: string}>}
  */
-export function hostWarnings(config: unknown): HostWarning[] {
+export function hostWarnings(config: unknown, devices: DeviceAccess | null = null): HostWarning[] {
   const c = asObject(config);
   const warnings: HostWarning[] = [];
   const evdiInfo = asObject(c.evdiInfo);
@@ -62,7 +65,7 @@ export function hostWarnings(config: unknown): HostWarning[] {
       level: 'warning',
       title: 'Virtual display is not ready',
       message: `EVDI diagnostic: ${evdiInfo.diagnostic}. Hermes virtual-display sessions may fail until this is fixed. The Audio/Video tab has a step-by-step install guide.`,
-      href: './config#Audio/Video',
+      href: './config#av',
       action: 'Open Audio/Video settings',
     });
   }
@@ -73,7 +76,7 @@ export function hostWarnings(config: unknown): HostWarning[] {
       level: 'warning',
       title: 'Hermes-KMS driver is not ready',
       message: `Hermes-KMS diagnostic: ${hermesKmsInfo.diagnostic}. Virtual-display sessions may fail until this is fixed. The Audio/Video tab has a step-by-step install guide for the Hermes-KMS driver.`,
-      href: './config#Audio/Video',
+      href: './config#av',
       action: 'Open Audio/Video settings',
     });
   }
@@ -84,7 +87,7 @@ export function hostWarnings(config: unknown): HostWarning[] {
       level: 'warning',
       title: 'Clipboard sync is not ready',
       message: `Clipboard diagnostic: ${clipboardInfo.diagnostic}. Install wl-clipboard on Wayland or xclip on X11 if you want Hestia clipboard sync.`,
-      href: './config#Audio/Video',
+      href: './config#input',
       action: 'Open clipboard setup',
     });
   }
@@ -118,7 +121,7 @@ export function hostWarnings(config: unknown): HostWarning[] {
       message: `${busyPorts.map(port => `${port.name} (${port.port})`).join(', ')} cannot be bound. `
         + 'Streams will fail the moment a client connects. Another Hermes may still be running, or '
         + 'another program has taken the port; changing the base port moves all of them at once.',
-      href: './config#Network',
+      href: './config#network',
       action: 'Open network settings',
     });
   }
@@ -129,19 +132,42 @@ export function hostWarnings(config: unknown): HostWarning[] {
       level: 'warning',
       title: 'Virtual display uses a CPU capture copy',
       message: 'EVDI has no render node for direct VAAPI import. Hermes can still use hardware encoding, but the virtual-display capture path copies frames through system memory and may add latency.',
-      href: './config#Audio/Video',
+      href: './config#av',
       action: 'Open EVDI diagnostics',
     });
   }
 
-  if (c.platform === 'linux' && c.isolated_virtual_display_option && !evdiInfo.exclusiveLayoutSupported) {
+  if (c.platform === 'linux' && configFlagEnabled(c.isolated_virtual_display_option) && !evdiInfo.exclusiveLayoutSupported) {
     warnings.push({
       id: 'evdi-exclusive-layout',
       level: 'warning',
       title: 'Exclusive virtual-display layout is unavailable',
       message: 'Hermes cannot currently control this compositor output layout automatically. Physical monitors may remain enabled during virtual-display sessions.',
-      href: './config#Audio/Video',
+      href: './config#av',
       action: 'Open Audio/Video settings',
+    });
+  }
+
+  // UPnP maps the Web UI port too.
+  if (configFlagEnabled(c.upnp) && c.origin_web_ui_allowed === 'wan') {
+    warnings.push({
+      id: 'web-ui-internet',
+      level: 'danger',
+      title: 'This Web UI can be reached from the internet',
+      message: 'UPnP is on and anyone may open the login page. Allow only the home network, and use a VPN to manage this computer from outside.',
+      href: './config#network',
+      action: 'Open network settings',
+    });
+  } else if (configFlagEnabled(c.upnp) && devices?.allowed === 0) {
+    // Older containers turned UPnP on by themselves. No device can stream through the open ports.
+    warnings.push({
+      id: 'upnp-unused',
+      level: 'warning',
+      title: 'UPnP is on, but no device may connect from the internet',
+      message: 'Hermes asks your router to open its streaming ports to the internet, and no paired device is allowed to use them. '
+        + 'If you only stream at home or over a VPN, turn UPnP off.',
+      href: './config#network',
+      action: 'Open network settings',
     });
   }
 

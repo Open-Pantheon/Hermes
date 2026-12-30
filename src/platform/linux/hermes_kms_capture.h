@@ -10,7 +10,42 @@
 #include <cstdint>
 #include <limits>
 
+// local includes
+#include "src/platform/common.h"
+
 namespace VDISPLAY::hermes_kms {
+
+  enum class capture_route_e {
+    refused,  ///< No capture suits the encoder.
+    cpu_copy,  ///< Frames are copied to memory the CPU can read.
+    zero_copy,  ///< Frames stay in the buffers of the display.
+  };
+
+  /**
+   * @brief How a Hermes-KMS display is captured.
+   * @param memory Where the encoder wants its frames.
+   * @param force_cpu_copy Copy for VA-API too, for tests.
+   * @details NVENC needs the copy: NVIDIA's EGL import of these system-memory
+   * DMA-BUFs reads the wrong pages beyond the first ones (diagonal-stripe
+   * corruption). PyroWave asks for system memory when the host encodes with
+   * Vulkan Video, and uploads the copy to a GPU. No other codec can use system
+   * memory here, so a host without a hardware encoder still fails the launch
+   * checks, which don't use PyroWave.
+   */
+  constexpr capture_route_e capture_route(platf::mem_type_e memory, bool pyrowave, bool force_cpu_copy) {
+    switch (memory) {
+      case platf::mem_type_e::cuda:
+        return capture_route_e::cpu_copy;
+      case platf::mem_type_e::vaapi:
+        return force_cpu_copy ? capture_route_e::cpu_copy : capture_route_e::zero_copy;
+      case platf::mem_type_e::vulkan:
+        return capture_route_e::zero_copy;
+      case platf::mem_type_e::system:
+        return pyrowave ? capture_route_e::cpu_copy : capture_route_e::refused;
+      default:
+        return capture_route_e::refused;
+    }
+  }
 
   constexpr uint64_t status_output_enabled = 1ULL << 0;
   constexpr uint64_t status_connected = 1ULL << 1;
@@ -51,6 +86,24 @@ namespace VDISPLAY::hermes_kms {
     uint64_t bound_fd_count;
     uint64_t reserved[5];
   };
+
+  /**
+   * The capture time of a picture: when the driver took it from the compositor.
+   * Unlike the time Hermes gets to it, that doesn't vary with how fast the
+   * capture thread wakes up or how long it waits for a free image.
+   *
+   * @param commit_ns The driver's CLOCK_MONOTONIC time, or 0 when there is none.
+   * @param now Used instead of a missing, future or old time. The first picture
+   * of a stream may have been on the display for hours.
+   */
+  inline std::chrono::steady_clock::time_point capture_time(uint64_t commit_ns, std::chrono::steady_clock::time_point now) {
+    constexpr std::chrono::nanoseconds oldest = std::chrono::milliseconds {100};
+    const auto now_ns = static_cast<uint64_t>(std::chrono::nanoseconds {now.time_since_epoch()}.count());
+    if (!commit_ns || commit_ns > now_ns || now_ns - commit_ns > static_cast<uint64_t>(oldest.count())) {
+      return now;
+    }
+    return now - std::chrono::nanoseconds {now_ns - commit_ns};
+  }
 
   /**
    * Wait for a real scanout, not merely the mode accepted at hotplug time.

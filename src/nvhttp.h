@@ -153,18 +153,32 @@ namespace nvhttp {
   /** Store preparation hints for a paired client's next GameStream launch. */
   void store_hestia_session_prepare(const std::string &client_uuid, hestia_session_prepare_t prepare);
 
+  /** Put a client's prepared settings into the session it launches. */
+  void apply_hestia_session_prepare(rtsp_stream::launch_session_t &session, const hestia_session_prepare_t &prepare, const crypto::named_cert_t &client);
+
   /** Consume unexpired preparation hints for a paired client's next launch. */
   std::optional<hestia_session_prepare_t> take_hestia_session_prepare(const std::string &client_uuid);
+
+  /**
+   * The resolution scale in a paired client's unexpired preparation hints,
+   * which stay for the next launch. A resume needs it: the client may state its
+   * scale only there.
+   */
+  std::optional<int> prepared_scale_factor(const std::string &client_uuid);
+
+  /// The virtual display choice this client last prepared, without taking the prepare. For /resume, too.
+  std::optional<bool> prepared_virtual_display(const std::string &client_uuid);
 
   /**
    * What the next launch of app `app_id` will apply for the settings a client
    * asks for, and who decides each one: {"virtual_display": {"requested",
    * "effective", "source"}, "scale_factor": {...}, "hdr": {...}}. Sources: "client",
    * "app_forced", "app", "host_default", "headless", "isolated_session", and
-   * for hdr "private_desktop", which has none.
+   * for hdr "private_desktop", which has none. "on_disconnect" is
+   * proc::on_disconnect(), or "disturbs_app" (see there).
    * Null when no app has that id.
    */
-  nlohmann::json describe_applied_settings(const std::string &app_id, bool virtual_display, int scale_factor, bool hdr);
+  nlohmann::json describe_applied_settings(const std::string &app_id, const crypto::named_cert_t &client, bool virtual_display, int scale_factor, bool hdr);
 
   /** Remove any unconsumed preparation hints for a paired client. */
   void clear_hestia_session_prepare(const std::string &client_uuid);

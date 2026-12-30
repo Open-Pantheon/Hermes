@@ -24,6 +24,19 @@ namespace {
 
 }  // namespace
 
+TEST(KScreenOutputs, OnlyMonitorsThatAreSwitchedOnCanBeWoken) {
+  EXPECT_EQ(
+    VDISPLAY::enabledPhysicalOutputs({
+      {.name = "DP-1", .connected = true, .enabled = false},
+      {.name = "DP-2", .connected = true, .enabled = true, .priority = 1},
+      {.name = "HDMI-A-1", .connected = false, .enabled = true},
+      {.name = "Virtual-1", .connected = true, .enabled = true},
+    }),
+    (std::set<std::string> {"DP-2"})
+  );
+  EXPECT_TRUE(VDISPLAY::enabledPhysicalOutputs({}).empty());
+}
+
 TEST(KScreenModePush, DrivesTheOutputAtTheModeTheClientAskedFor) {
   // The reported regression: a 480p session that arrived as 1080p because the
   // command enabled and placed the output but never named a mode.
@@ -35,6 +48,13 @@ TEST(KScreenModePush, DrivesTheOutputAtTheModeTheClientAskedFor) {
     " output.Virtual-1.position.2560,0"
     " output.Virtual-1.mode.854x480@60"
   );
+}
+
+TEST(KScreenModePush, AFractionalRateIsRoundedLikeKScreenDoes) {
+  EXPECT_EQ(VDISPLAY::refreshRateHz(59940), 60);
+  EXPECT_EQ(VDISPLAY::refreshRateHz(119880), 120);
+  EXPECT_EQ(VDISPLAY::refreshRateHz(60000), 60);
+  EXPECT_EQ(VDISPLAY::refreshRateHz(23976), 24);
 }
 
 TEST(KScreenModePush, OmitsTheModeSoARejectedLayoutCanBeRetried) {

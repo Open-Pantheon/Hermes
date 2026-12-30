@@ -4,7 +4,7 @@ set -euo pipefail
 umask 022
 
 usage() {
-  printf '%s\n'     'usage: stage-install.sh --mcpp ROOT [--result FILE ... | --host FILE --assets DIR --version-header FILE]'     'Optional artifacts: --card-broker FILE --session-broker FILE --detached-session FILE --gamemode FILE --tray-app FILE'     'Optional payload settings: --tray --pyrowave-prefix DIR --libdir PATH'
+  printf '%s\n'     'usage: stage-install.sh --mcpp ROOT [--result FILE ... | --host FILE --assets DIR --version-header FILE]'     'Optional artifacts: --card-broker FILE --session-broker FILE --detached-session FILE --gamemode FILE --tray-app FILE'     'Optional payload settings: --tray --pyrowave-prefix DIR --webtransport-prefix DIR --libdir PATH'
 }
 
 fail() {
@@ -36,7 +36,7 @@ while (( $# )); do
   case "$option" in
     -h|--help) usage; exit ;;
     --tray) [[ $1 == --tray ]] || fail "invalid option: $1"; tray=true ;;
-    --result|--host|--assets|--version-header|--card-broker|--session-broker|--detached-session|--gamemode|--tray-app|--pyrowave-prefix|--libdir)
+    --result|--host|--assets|--version-header|--card-broker|--session-broker|--detached-session|--gamemode|--tray-app|--pyrowave-prefix|--webtransport-prefix|--libdir)
       if [[ $1 == *=* ]]; then
         value=${1#*=}
       else
@@ -47,7 +47,7 @@ while (( $# )); do
       fi
       case "$option" in
         --result) results+=("$value") ;;
-        --pyrowave-prefix|--libdir) options[${option#--}]=$value ;;
+        --pyrowave-prefix|--webtransport-prefix|--libdir) options[${option#--}]=$value ;;
         *) options[${option#--}]=$value; explicit=true ;;
       esac
       ;;
@@ -263,13 +263,26 @@ stage_pyrowave() {
   fi
 }
 
+# The Hestia adapter is linked statically, so only its license texts are staged.
+stage_webtransport() {
+  local prefix=${options[webtransport-prefix]-} file
+  if ! LC_ALL=C grep -aFq hestiaWebTransportTicket -- "$host"; then
+    [[ -z $prefix ]] || fail 'Hermes was built without WebTransport'
+    return
+  fi
+  prefix=${prefix:-$repo/target/hestia-webtransport/install}
+  [[ -f $prefix/share/licenses/hestia-webtransport/THIRD-PARTY-LICENSES ]] ||
+    fail "no license texts for the linked WebTransport adapter in $prefix"
+  for file in "$prefix"/share/licenses/hestia-webtransport/*; do
+    install -Dm 644 -- "$file" "$share/licenses/hermes/hestia-webtransport/${file##*/}"
+  done
+}
+
 mkdir -p -- "$share"
 cp -RL -- "$assets" "$data"
 find "$data" -type f -exec chmod 644 {} +
 install -Dm 755 -- "$host" "$binaries/hermes"
-for name in hermes-gamescope-launch hermes-monitor-recovery; do
-  install -m 755 -- "$misc/$name" "$binaries/$name"
-done
+install -m 755 -- "$misc/hermes-gamescope-launch" "$binaries/hermes-gamescope-launch"
 for allow in card-broker session-broker; do
   binary=${options[$allow]-}
   [[ -n $binary ]] || continue
@@ -320,6 +333,7 @@ render "desktop/$fqdn.metainfo.xml" "$share/metainfo/$fqdn.metainfo.xml"
 render systemd/hermes.service.in "$user_units/hermes.service"
 shopt -s nullglob dotglob
 stage_pyrowave
+stage_webtransport
 find "$root" -type d -exec chmod 755 {} +
 
 # Verify the essential installed paths before publishing the tree atomically.

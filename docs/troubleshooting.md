@@ -28,7 +28,8 @@ If you experience unusual mouse behavior, try attaching a physical mouse to the 
 ### Web UI Access
 Can't access the web UI?
 
-1. Check firewall rules.
+1. Check the [firewall](getting_started.md#firewall). To open the Web UI from another device, TCP port 47990 has to be
+   open too.
 
 ### Controller works on Steam but not in games
 One trick might be to change Steam settings and check or uncheck the configuration to support Xbox/PlayStation
@@ -67,8 +68,9 @@ For Android clients use
 
 For iOS clients use [HE.NET Network Tools](https://apps.apple.com/us/app/he-net-network-tools/id858241710).
 
-If you are testing a remote connection (over the internet), you will need to
-forward the port 5201 (TCP and UDP) from your host.
+If you are testing a remote connection, run the test over a VPN if you have one.
+Over the internet you will need to forward the port 5201 (TCP and UDP) from your
+host. `iperf3` accepts anyone: stop it and remove the forward when you are done.
 
 ### Packet loss (Buffer overrun)
 If the host PC (running Hermes) has a much faster connection to the network

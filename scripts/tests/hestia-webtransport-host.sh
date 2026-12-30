@@ -38,6 +38,7 @@ fixture=$(mktemp -d)
 host_pid=
 display_pid=
 pulse_pid=
+port_pid=
 host_id=0a7be626-c706-4081-9a8a-70b6bc129841
 http_port=48289
 status_port=48443
@@ -72,6 +73,10 @@ stop_host() {
 cleanup() {
     local status=$?
     stop_host
+    if [[ -n $port_pid ]]; then
+        kill "$port_pid" 2>/dev/null || true
+        wait "$port_pid" 2>/dev/null || true
+    fi
     if [[ -n $display_pid ]]; then
         kill "$display_pid" 2>/dev/null || true
         wait "$display_pid" 2>/dev/null || true
@@ -100,7 +105,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=hestia-status-fixtur
     -addext basicConstraints=critical,CA:FALSE \
     -keyout "$client/client.key" -out "$client/client.pem" > /dev/null 2>&1
 jq -n --rawfile cert "$client/client.pem" --arg id "$host_id" \
-    '{root:{uniqueid:$id,
+    '{username:"fixture",salt:"fixture",password:"fixture",root:{uniqueid:$id,
         named_devices:[{name:"Hestia status fixture",uuid:"87135f4d-1023-44c7-97f9-1e5dab3ec091",cert:$cert}]}}' \
     > "$state/hermes_state.json"
 jq -n --rawfile cert "$client/client.pem" --rawfile key "$client/client.key" \
@@ -337,17 +342,50 @@ EOF
         sleep 0.25
     done
     [[ $ready == true ]]
+    # A client asks the configuration server for WebTransport, and that server
+    # can open a moment after the one that answered above.
+    wait_for_listener "$log" "Configuration UI available at"
 }
 
 wait_for_listener() {
     local log=$1
     local banner=$2
-    for _ in {1..80}; do
+    local tries=${3:-80}
+    local i
+    for ((i = 0; i < tries; i++)); do
         grep -Fq "$banner" "$log" && return
         kill -0 "$host_pid"
         sleep 0.1
     done
     grep -Fq "$banner" "$log"
+}
+
+expect_listener_state() {
+    curl --noproxy 127.0.0.1 --max-time 5 -fsS --cacert "$state/host.pem" \
+        -H "Authorization: Bearer $(< "$XDG_RUNTIME_DIR/hermes/local-api.token")" \
+        "https://127.0.0.1:$((http_port + 1))/api/webtransport/status" |
+        jq -e --arg state "$1" --argjson port "$2" '. == {state: $state, port: $port}' > /dev/null
+}
+
+# Launch and cancel. Only a Hestia request for the route may see any of it.
+check_launch_offer() {
+    local query="uniqueid=0123456789abcdef&appid=$(find_app_id)&mode=1280x720x60&rikeyid=1&corever=1"
+    query+="&rikey=000102030405060708090a0b0c0d0e0f&localAudioPlayMode=0&surroundAudioInfo=196610"
+    local request=(curl --noproxy 127.0.0.1 --max-time 20 -fsS --cacert "$state/host.pem"
+        --cert "$client/client.pem" --key "$client/client.key")
+    local url="https://127.0.0.1:$((http_port - 5))"
+    local reply
+    reply=$("${request[@]}" "$url/launch?$query")
+    "${request[@]}" "$url/cancel?uniqueid=0123456789abcdef" > /dev/null
+    grep -Fq '<gamesession>1</gamesession>' <<< "$reply"
+    if grep -Fq hestia <<< "$reply"; then
+        return 1
+    fi
+    reply=$("${request[@]}" "$url/launch?$query&hestiaWebTransportMedia=1")
+    "${request[@]}" "$url/cancel?uniqueid=0123456789abcdef" > /dev/null
+    grep -Eq '<hestiaWebTransportTicket>[0-9A-Fa-f]{32}</hestiaWebTransportTicket>' <<< "$reply"
+    # A fifth of 60 fps, so 12 pictures a second on a still screen.
+    grep -Fq '<hestiaWebTransportPause>84</hestiaWebTransportPause>' <<< "$reply"
 }
 
 run_status() {
@@ -358,6 +396,9 @@ run_status() {
     start_host "$name" "$port"
     if [[ $port -ne 0 ]]; then
         wait_for_listener "$fixture/host-$name.log" "Hestia WebTransport status listening on UDP $port"
+        expect_listener_state listening "$port"
+    else
+        expect_listener_state off 0
     fi
     report=$(timeout 20s "$paired_status" "$client" "$host_id")
     printf '%s\n' "$report"
@@ -371,6 +412,56 @@ run_status() {
         run_rebound_media
     elif [[ -n $paired_media ]]; then
         run_media "$port"
+        if [[ $port -ne 0 ]]; then
+            check_launch_offer
+        fi
+    fi
+    stop_host
+}
+
+run_busy_port() {
+    local log="$fixture/host-busy.log"
+    local report
+    python3 -c '
+import socket, sys, time
+holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+holder.bind(("0.0.0.0", int(sys.argv[1])))
+print("held", flush=True)
+time.sleep(120)
+' "$status_port" > "$fixture/port-held" &
+    port_pid=$!
+    for _ in {1..100}; do
+        [[ -s $fixture/port-held ]] && break
+        kill -0 "$port_pid"
+        sleep 0.1
+    done
+    [[ -s $fixture/port-held ]]
+    start_host busy "$status_port"
+    wait_for_listener "$log" "Could not start Hestia WebTransport on UDP $status_port"
+    expect_listener_state port_busy "$status_port"
+    report=$(timeout 20s "$paired_status" "$client" "$host_id")
+    grep -Fq 'Hermes did not advertise a supported WebTransport endpoint' <<< "$report"
+
+    kill "$port_pid"
+    wait "$port_pid" 2>/dev/null || true
+    port_pid=
+    # The host retries every 30 seconds.
+    wait_for_listener "$log" "Hestia WebTransport status listening on UDP $status_port" 400
+    report=$(timeout 20s "$paired_status" "$client" "$host_id")
+    printf '%s\n' "$report"
+    grep -Fq 'Paired WebTransport status ready' <<< "$report"
+    expect_listener_state listening "$status_port"
+    stop_host
+}
+
+run_stream_port() {
+    # GameStream's video port. The listener must leave it alone.
+    local port=$((http_port + 9))
+    start_host reserved "$port"
+    wait_for_listener "$fixture/host-reserved.log" "Could not start Hestia WebTransport on UDP $port"
+    expect_listener_state port_reserved "$port"
+    if [[ -n $paired_media ]]; then
+        run_media 0
     fi
     stop_host
 }
@@ -476,6 +567,8 @@ run_browser() {
 
 run_status enabled "$status_port" 'Paired WebTransport status ready'
 run_status disabled 0 'Paired GameStream status ready'
+run_busy_port
+run_stream_port
 if [[ ${HERMES_TEST_NATIVE_FAILOVER:-0} == 1 ]]; then
     test -x "$paired_media"
     run_status interrupted "$status_port" 'Paired WebTransport status ready'

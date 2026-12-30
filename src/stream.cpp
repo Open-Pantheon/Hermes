@@ -32,12 +32,14 @@ extern "C" {
 #include "adaptive_fec.h"
 #include "client_mic_router.h"
 #include "config.h"
+#include "control_sessions.h"
 #include "crypto.h"
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
 #include "network.h"
+#include "packet_sessions.h"
 #include "platform/common.h"
 #include "process.h"
 #include "session_activity_counter.h"
@@ -52,6 +54,8 @@ extern "C" {
 #include "video_loss_monitor.h"
 #ifdef HERMES_BUILD_WEBTRANSPORT
   #include "webtransport_listener.h"
+  #include "webtransport_pause.h"
+  #include "webtransport_ticket.h"
 #endif
 
 import hermes.client_link_monitor;
@@ -231,6 +235,14 @@ namespace stream {
     std::uint8_t right[DS_EFFECT_PAYLOAD_SIZE];
   };
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  struct control_media_ticket_t {
+    control_header_v2 header;
+
+    media_ticket_t offer;
+  };
+#endif
+
   struct control_hdr_mode_t {
     control_header_v2 header;
 
@@ -355,10 +367,13 @@ namespace stream {
     std::unordered_map<std::uint16_t, std::function<void(session_t *, const std::string_view &)>> _map_type_cb;
 
     // All active sessions (including those still waiting for a peer to connect)
-    sync_util::sync_t<std::vector<session_t *>> _sessions;
+    sync_util::sync_t<control_sessions_t<session_t>> _sessions;
 
     // ENet peer to session mapping for sessions with a peer connected
     sync_util::sync_t<std::map<net::peer_t, session_t *>> _peer_to_session;
+
+    /// Ends the wait in iterate() when a session has a message for its client.
+    std::shared_ptr<util::wakeup_t> _wakeup = std::make_shared<util::wakeup_t>();
 
     ENetAddress _addr;
     net::host_t _host;
@@ -407,6 +422,9 @@ namespace stream {
 
     safe::shared_t<broadcast_ctx_t>::ptr_t broadcast_ref;
 
+    /// What this session's packets carry; see packet_sessions.
+    void *packet_key {};
+
     boost::asio::ip::address localAddress;
 
     struct {
@@ -418,6 +436,7 @@ namespace stream {
       std::atomic<std::int64_t> last_loss_ms {0};
 
       int lowseq;
+      std::chrono::steady_clock::time_point last_frame_time;  ///< RTP time of the last frame, before conversion to 90 kHz.
       udp::endpoint peer;
 
       std::optional<crypto::cipher::gcm_t> cipher;
@@ -471,6 +490,7 @@ namespace stream {
 
       platf::feedback_queue_t feedback_queue;
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;
+      safe::mail_raw_t::event_t<platf::screen_mode_t> screen_mode;
     } control;
 
     std::uint32_t launch_session_id;
@@ -499,11 +519,15 @@ namespace stream {
     std::atomic<session::termination_reason_e> termination_reason {session::termination_reason_e::UNKNOWN};
     std::chrono::steady_clock::time_point started_at;
 #ifdef HERMES_BUILD_WEBTRANSPORT
-    std::shared_ptr<webtransport::media_offer_t> media_offer;
+    /// The control thread replaces it when the client asks for a new ticket.
+    std::atomic<std::shared_ptr<webtransport::media_offer_t>> media_offer;
+    media_ticket_limit_t media_ticket_limit;
+    crypto::p_named_cert_t paired_client;
     // Written independently by the video and audio broadcast threads.
     std::uint32_t media_video_sequence {};
     std::optional<std::uint64_t> media_video_timestamp_us;
     std::uint32_t media_audio_sequence {};
+    media_pause_t media_pause;
 #endif
     std::chrono::system_clock::time_point connected_at;
     // The end timestamps are protected by termination_stats_mutex.
@@ -523,7 +547,14 @@ namespace stream {
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
   static void apply_webtransport_keyframe_request(session_t &session) {
-    if (const auto &offer = session.media_offer; offer && offer->take_keyframe_request()) {
+    if (const auto offer = session.media_offer.load(); offer && offer->take_keyframe_request()) {
+      session.video.idr_events->raise(true);
+    }
+  }
+
+  /// GameStream sends these tracks again unless they are in the mask.
+  static void set_media_pause(session_t &session, std::uint8_t tracks) {
+    if (session.media_pause.set(tracks)) {
       session.video.idr_events->raise(true);
     }
   }
@@ -617,6 +648,9 @@ namespace stream {
   void end_broadcast(broadcast_ctx_t &ctx);
 
   static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
+
+  /// The sessions whose packets the broadcast threads may send.
+  static packet_sessions_t<session_t> packet_sessions;
 
   /**
    * @brief Split a received control packet into its type and payload.
@@ -832,7 +866,7 @@ namespace stream {
 
   void control_server_t::iterate(std::chrono::milliseconds timeout) {
     ENetEvent event;
-    auto res = enet_host_service(_host.get(), &event, timeout.count());
+    auto res = net::service_host(_host.get(), &event, timeout, *_wakeup);
 
     if (res > 0) {
       auto session = get_session(event.peer, event.data);
@@ -1218,6 +1252,63 @@ namespace stream {
     server->flush();
   }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  /**
+   * @brief Offer WebTransport again after the client fell back to GameStream.
+   *
+   * Only for a launch that got an offer. A request that is not allowed gets no
+   * answer. Runs on the control thread.
+   */
+  void renew_media_offer(session_t &session) {
+    const auto previous = session.media_offer.load();
+    if (!previous || !previous->browser_certificate_sha256().empty() || session.config.controlProtocolType != 13 ||
+        session.state.load(std::memory_order_acquire) != session::state_e::RUNNING ||
+        !(session.permission.get() & crypto::PERM::_allow_view) ||
+        !session.media_ticket_limit.allow(std::chrono::steady_clock::now())) {
+      return;
+    }
+
+    std::shared_ptr<webtransport::media_offer_t> offer;
+    try {
+      // Checks the pairing and the route again, as for a launch. The listener
+      // does the same when the client uses the ticket.
+      const auto *peer = reinterpret_cast<const sockaddr *>(&session.control.peer->address.address);
+      offer = webtransport::prepare_media(session.paired_client, boost::asio::ip::make_address(platf::from_sockaddr(peer)));
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "Could not renew the WebTransport offer: "sv << e.what();
+    }
+    if (!offer) {
+      return;
+    }
+
+    // The new source has no receiver yet, so GameStream must play until then.
+    session.media_offer.store(offer);
+    set_media_pause(session, 0);
+    previous->withdraw();
+    previous->log_sender_stats(session.launch_session_id);
+    if (session.state.load() != session::state_e::RUNNING) {
+      offer->withdraw();
+      return;
+    }
+
+    control_media_ticket_t plaintext;
+    plaintext.header.type = media_ticket_type;
+    plaintext.header.payloadLength = sizeof(plaintext.offer);
+    plaintext.offer.port = offer->port();
+    plaintext.offer.longest_frame_gap_ms = std::chrono::ceil<std::chrono::milliseconds>(video::longest_frame_gap(session.config.monitor.encodingFramerate)).count();
+    plaintext.offer.ticket = offer->ticket_bytes();
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+      encrypted_payload;
+    const auto payload = encode_control(&session, util::view(plaintext), encrypted_payload);
+    if (payload.empty() || session.broadcast_ref->control_server.send(payload, session.control.peer)) {
+      BOOST_LOG(warning) << "Couldn't send a WebTransport ticket to ["sv << session.device_name << ']';
+      return;
+    }
+    BOOST_LOG(info) << "Offered WebTransport to ["sv << session.device_name << "] again"sv;
+  }
+#endif
+
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
@@ -1238,6 +1329,23 @@ namespace stream {
         session->video.last_loss_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(now).count(), std::memory_order_relaxed);
       }
     });
+
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    server->map(media_pause_type, [](session_t *session, const std::string_view &payload) {
+      const auto offer = session->media_offer.load();
+      if (payload.empty() || !offer || session->config.controlProtocolType != 13) {
+        return;
+      }
+      // Until a client gets media from the offer, GameStream is all it has.
+      const std::uint8_t tracks = offer->playing() ? payload.front() : 0;
+      BOOST_LOG(debug) << "Client ["sv << session->device_name << "] paused GameStream tracks: "sv << static_cast<int>(tracks);
+      set_media_pause(*session, tracks);
+    });
+
+    server->map(media_ticket_request_type, [](session_t *session, const std::string_view &) {
+      renew_media_offer(*session);
+    });
+#endif
 
     server->map(packetTypes[IDX_START_A], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_START_A]"sv;
@@ -1584,6 +1692,11 @@ namespace stream {
       }
 
       session->shutdown_event->raise(true);
+    }
+
+    // Raising controlEnd lets a session be freed, and the microphone thread
+    // still reads the list.
+    for (auto *session : server->_sessions->close()) {
       session->controlEnd.raise(true);
     }
 
@@ -1783,7 +1896,11 @@ namespace stream {
 
       frame_network_latency_logger.first_point_now();
 
-      auto session = (session_t *) packet->channel_data;
+      const auto sending = packet_sessions.use(packet->channel_data);
+      if (!sending) {
+        continue;
+      }
+      auto session = sending.get();
       auto lowseq = session->video.lowseq;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
@@ -1795,8 +1912,8 @@ namespace stream {
       // part of the payload.
       if (packet->is_idr() && packet->replacements) {
         for (auto &replacement : *packet->replacements) {
-          auto frame_old = replacement.old;
-          auto frame_new = replacement._new;
+          const auto &frame_old = replacement.old;
+          const auto &frame_new = replacement._new;
 
           payload_with_replacements = replace(payload, frame_old, frame_new);
           payload = {(char *) payload_with_replacements.data(), payload_with_replacements.size()};
@@ -1807,7 +1924,9 @@ namespace stream {
       apply_webtransport_keyframe_request(*session);
       std::shared_ptr<video::packet_raw_t> retained_packet;
       std::shared_ptr<std::vector<std::uint8_t>> retained_replacements;
-      if (const auto &offer = session->media_offer; offer && offer->active()) {
+      const auto offer = session->media_offer.load();
+      bool submitted = false;
+      if (offer && offer->active()) {
         const auto sequence = session->media_video_sequence++;
         try {
           // Retain the encoder allocation for both senders. When the existing
@@ -1827,11 +1946,22 @@ namespace stream {
             timestamp = std::max(timestamp, *session->media_video_timestamp_us + 1);
           }
           session->media_video_timestamp_us = timestamp;
-          offer->submit(webtransport::media_offer_t::track_e::video, sequence, timestamp,
-                        {reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size()}, std::move(owner));
+          submitted = offer->submit(webtransport::media_offer_t::track_e::video, sequence, timestamp,
+                                    {reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size()}, std::move(owner));
         } catch (const std::bad_alloc &) {
           // An optional handoff cannot interrupt the existing RTP sender.
         }
+      }
+      if (offer && !offer->active()) {
+        set_media_pause(*session, 0);
+      }
+      // Before any packet number or encryption counter moves.
+      if (session->media_pause.hold_video(packet->is_idr())) {
+        if (submitted) {
+          session->video.frames_sent.fetch_add(1, std::memory_order_relaxed);
+          session->video.bytes_sent.fetch_add(payload.size(), std::memory_order_relaxed);
+        }
+        continue;
       }
 #endif
 
@@ -1952,6 +2082,18 @@ namespace stream {
         size_t ratecontrol_frame_packets_sent = 0;
         size_t ratecontrol_group_packets_sent = 0;
 
+        // RTP video timestamps use a 90 KHz clock and the frame_timestamp from when the frame was captured
+        // When a timestamp isn't available (duplicate frames), the timestamp from rate control is used instead.
+        // That can be later than the capture time of the frame after it, so keep the order in which they are sent.
+        using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
+        const bool frame_is_dupe = !packet->frame_timestamp;
+        const auto frame_time = std::max(
+          packet->frame_timestamp.value_or(ratecontrol_next_frame_start),
+          session->video.last_frame_time + std::chrono::ceil<std::chrono::nanoseconds>(rtp_tick {1})
+        );
+        session->video.last_frame_time = frame_time;
+        const uint32_t timestamp = std::chrono::round<rtp_tick>(frame_time - video_epoch).count();
+
         auto blockIndex = 0;
         bool sent_frame = false;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
@@ -1996,16 +2138,6 @@ namespace stream {
           };
 
           size_t next_shard_to_send = 0;
-
-          // RTP video timestamps use a 90 KHz clock and the frame_timestamp from when the frame was captured
-          // When a timestamp isn't available (duplicate frames), the timestamp from rate control is used instead.
-          bool frame_is_dupe = false;
-          if (!packet->frame_timestamp) {
-            packet->frame_timestamp = ratecontrol_next_frame_start;
-            frame_is_dupe = true;
-          }
-          using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
-          uint32_t timestamp = std::chrono::round<rtp_tick>(*packet->frame_timestamp - video_epoch).count();
 
           // set FEC info now that we know for sure what our percentage will be for this frame
           for (auto x = 0; x < shards.size(); ++x) {
@@ -2161,11 +2293,16 @@ namespace stream {
         break;
       }
 
-      auto session = static_cast<session_t *>(packet->channel_data);
+      const auto sending = packet_sessions.use(packet->channel_data);
+      if (!sending) {
+        continue;
+      }
+      auto session = sending.get();
       auto *packet_data = &packet->data;
 #ifdef HERMES_BUILD_WEBTRANSPORT
       std::shared_ptr<audio::buffer_t> retained_audio;
-      if (const auto &offer = session->media_offer; offer && offer->active()) {
+      const auto offer = session->media_offer.load();
+      if (offer && offer->active()) {
         const auto sequence = session->media_audio_sequence++;
         try {
           retained_audio = std::make_shared<audio::buffer_t>(std::move(packet->data));
@@ -2176,6 +2313,12 @@ namespace stream {
         } catch (const std::bad_alloc &) {
           // An optional handoff cannot interrupt the existing RTP sender.
         }
+      }
+      if (offer && !offer->active()) {
+        set_media_pause(*session, 0);
+      }
+      if (session->media_pause.hold_audio()) {
+        continue;
       }
 #endif
 
@@ -2389,6 +2532,7 @@ namespace stream {
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
 
     broadcast_shutdown_event->raise(true);
+    ctx.control_server._wakeup->signal();
 
     auto video_packets = mail::man->queue<video::packet_t>(mail::video_packets);
     auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
@@ -2521,7 +2665,7 @@ namespace stream {
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
-    video::capture(session->mail, session->config.monitor, session);
+    video::capture(session->mail, session->config.monitor, session->packet_key);
   }
 
   void audioThread(session_t *session) {
@@ -2542,12 +2686,16 @@ namespace stream {
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
-    audio::capture(session->mail, session->config.audio, session);
+    audio::capture(session->mail, session->config.audio, session->packet_key);
   }
 
   namespace session {
     session_activity_counter_t running_sessions;
     std::atomic_uint shared_running_sessions;
+
+    std::optional<platf::screen_mode_t> screen_mode(const session_t &session) {
+      return session.control.screen_mode->view(0ms);
+    }
 
     state_e state(session_t &session) {
       return session.state.load(std::memory_order_relaxed);
@@ -2655,6 +2803,12 @@ namespace stream {
     }
 
     void record_termination(session_t &session, termination_reason_e reason) {
+#ifdef HERMES_BUILD_WEBTRANSPORT
+      // The threads take a moment to end. An unused ticket ends right away.
+      if (const auto offer = session.media_offer.load()) {
+        offer->withdraw();
+      }
+#endif
       std::lock_guard lock {termination_stats_mutex};
       session.ended_at = std::chrono::steady_clock::now();
       session.disconnected_at = std::chrono::system_clock::now();
@@ -2778,6 +2932,7 @@ namespace stream {
       // used (a crash when it encrypted the next termination message).
       session.control.send_termination.store(true, std::memory_order_release);
       session.shutdown_event->raise(true);
+      session.broadcast_ref->control_server._wakeup->signal();
     }
 
     void join(session_t &session) {
@@ -2799,10 +2954,16 @@ namespace stream {
       session.videoThread.join();
       BOOST_LOG(debug) << "Waiting for audio to end..."sv;
       session.audioThread.join();
+      // Nothing adds packets any more, but some can still be queued.
+      packet_sessions.remove(session.packet_key);
+      // Ending the app can rightly take longer, here in pause() or on the
+      // control thread, and has limits of its own.
+      task_pool.cancel(force_kill);
+      fg.disable();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
 #ifdef HERMES_BUILD_WEBTRANSPORT
-      if (const auto &offer = session.media_offer) {
+      if (const auto offer = session.media_offer.load()) {
         offer->log_sender_stats(session.launch_session_id);
       }
 #endif
@@ -2906,6 +3067,14 @@ namespace stream {
         return -1;
       }
 
+      // The control thread sends these. Wake it, or rumble, controller lights
+      // and HDR changes wait for the client's next message.
+      const auto wake = [wakeup = session.broadcast_ref->control_server._wakeup]() {
+        wakeup->signal();
+      };
+      session.control.feedback_queue->on_raise(wake);
+      session.control.hdr_queue->on_raise(wake);
+
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
@@ -2923,15 +3092,20 @@ namespace stream {
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
       session.started_at = std::chrono::steady_clock::now();
       session.connected_at = std::chrono::system_clock::now();
-      session.state.store(state_e::STARTING, std::memory_order_relaxed);
 
       // Publish only after the control deadline and peer addresses are initialized.
       // The control thread may inspect the session as soon as this lock is released.
       {
         auto lg = session.broadcast_ref->control_server._sessions.lock();
-        session.broadcast_ref->control_server._sessions->push_back(&session);
+        if (!session.broadcast_ref->control_server._sessions->add(session)) {
+          BOOST_LOG(warning) << "The last stream is still ending; the client has to connect again"sv;
+          return -1;
+        }
+        // Not before the check: stop() waits for as long as this is STARTING.
+        session.state.store(state_e::STARTING, std::memory_order_relaxed);
       }
 
+      session.packet_key = packet_sessions.add(session);
       session.audioThread = std::thread {audioThread, &session};
       session.videoThread = std::thread {videoThread, &session};
 
@@ -2944,8 +3118,8 @@ namespace stream {
       });
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
-      if (session.media_offer && session.media_offer->has_gamepad()) {
-        input::start_webtransport_gamepad(session.input, session.media_offer, [weak = session.weak_from_this()] {
+      if (const auto offer = session.media_offer.load(); offer && offer->has_gamepad()) {
+        input::start_webtransport_gamepad(session.input, offer, [weak = session.weak_from_this()] {
           const auto active = weak.lock();
           if (!active || active->state.load(std::memory_order_acquire) != state_e::RUNNING || active->shutdown_event->peek()) {
             return false;
@@ -2998,6 +3172,7 @@ namespace stream {
       session->launch_session_id = launch_session.id;
 #ifdef HERMES_BUILD_WEBTRANSPORT
       session->media_offer = launch_session.media_offer;
+      session->paired_client = launch_session.paired_client;
 #endif
       session->gamepad_state = launch_session.gamepad_state;
       session->device_name = launch_session.device_name;
@@ -3038,6 +3213,7 @@ namespace stream {
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
+      session->control.screen_mode = mail->event<platf::screen_mode_t>(mail::screen_mode);
       session->control.legacy_input_enc_iv = launch_session.iv;
       session->control.cipher = crypto::cipher::gcm_t {
         launch_session.gcm_key,

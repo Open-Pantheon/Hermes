@@ -174,6 +174,13 @@ if it is not.
 Install the clipboard helper this host is missing. On Linux pkexec owns the
 privilege prompt, so Hermes never handles an admin password.
 
+## WebTransport for Hestia
+
+### GET /api/webtransport/status
+Report the `state` of the [WebTransport listener](configuration.md#hestia_webtransport_port)
+and its UDP `port`. The state is `unsupported`, `off`, `starting`, `listening`,
+or why it does not run: `port_busy`, `port_reserved`, `identity`, `stopped` or `failed`.
+
 ## Hestia API v1
 
 Authenticated by the paired client certificate, not the admin password — see
@@ -198,10 +205,27 @@ values and the `source` that decided (`client`, `app_forced`, `app`,
 `host_default`, `headless` or `isolated_session`; for `hdr` also
 `private_desktop` or `display_backend`, which cannot do HDR). The client's choice wins
 unless an app forces its own setting; a client can show where that happened.
+`on_disconnect` says what happens to the app when the stream ends: `ends_app`,
+`runs_commands` (its pause commands, or the device's undo commands),
+`disturbs_app` (it goes on, but its display is replaced for another mode, as
+with EVDI and with one display per client, which can move its windows; or its
+display never changes its mode, as in a Gamescope session of its own) or
+`keeps_app`. Only with the last one may a client end its stream and start it
+again by itself, for example to follow another screen.
 
 ### POST /api/hestia/v1/session/stop
 Clear this client's prepared session and stop the stream it owns, if one is
 running. Requires the `launch` permission.
+
+### GET /api/hestia/v1/stream/info
+Report what this client's stream goes through. Requires the `view` permission.
+
+- `readiness`: the capture, encoder and GPU as the last capture check before a
+  launch found them, or `null`. Its `fps` is the requested rate.
+- `screen`: the `width`, `height` and `refresh_hz` of the screen the running
+  stream captures, or `null` without one. It can differ from the requested mode,
+  for example on a physical monitor. `refresh_hz` is 0 when the capture cannot
+  tell, for example with EVDI.
 
 ### GET /api/hestia/v1/display/status
 Report the virtual display and physical-monitor state: which backend is in use,
@@ -209,8 +233,9 @@ whether the physical outputs were disabled for a stream, and whether a recovery
 state file exists. Requires the `view` permission.
 
 ### POST /api/hestia/v1/display/recover
-Restore the physical display layout after a session left it disabled. Requires
-the `launch` permission.
+Restore the physical display layout after a session left it disabled. Answers
+with the error `display_recovery_failed` when that did not work. Requires the
+`launch` permission.
 
 ### GET /api/hestia/v1/client/permissions
 Report the calling client's own id and the permissions it was granted, plus the

@@ -101,7 +101,8 @@ namespace stream {
     struct video_traffic_t {
       std::uint32_t id;
       std::string client_name;
-      /// Video datagram payload accepted by the socket, including FEC.
+      /// Video datagram payload accepted by the socket, including FEC. While the
+      /// client pauses GameStream, the pictures sent over WebTransport instead.
       std::uint64_t bytes_sent;
       std::string client_id;
       std::int64_t connected_at_ms;
@@ -113,6 +114,9 @@ namespace stream {
 
     /// Available once a running session has sent video.
     std::optional<video_traffic_t> video_traffic(const session_t &session);
+
+    /// The screen a session captures, once its capture runs.
+    std::optional<platf::screen_mode_t> screen_mode(const session_t &session);
 
     std::optional<client_stream_history_t> video_history(const std::string &client_id);
 

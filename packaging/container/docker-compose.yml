@@ -107,7 +107,9 @@ services:
     #   - "47984-47990:47984-47990/tcp"
     #   - "48010:48010/tcp"
     #   - "47998-48000:47998-48000/udp"
+    #   - "48001:48001/udp"  # Client microphone (stream_mic)
     #   - "48002:48002/udp"  # Optional paired media bandwidth test
+    #   - "48003:48003/udp"  # WebTransport for Hestia (hestia_webtransport_port)
 
     # NVIDIA GPUs — install the NVIDIA Container Toolkit on the host, then
     # uncomment. Merge NVIDIA_* into the "environment:" block above (a service

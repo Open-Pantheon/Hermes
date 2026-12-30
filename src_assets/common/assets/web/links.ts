@@ -1,11 +1,13 @@
 export const hermesWebsite = 'https://open-pantheon.github.io/Hermes/'
 export const hermesDocs = {
   gettingStarted: `${hermesWebsite}getting_started/`,
+  updating: `${hermesWebsite}getting_started/#updating`,
   prelogin: `${hermesWebsite}getting_started/#before-anyone-logs-in-experimental`,
   serverCommands: `${hermesWebsite}configuration/#server_cmd`,
   troubleshooting: `${hermesWebsite}troubleshooting/`,
   appExamples: `${hermesWebsite}app_examples/`,
   clientPermissions: `${hermesWebsite}api/#get-apihestiav1clientpermissions`,
+  internetStreaming: `${hermesWebsite}configuration/#streaming-from-outside-your-home`,
   displayMode: `${hermesWebsite}app_examples/#changing-resolution-and-refresh-rate`,
   preparationCommands: `${hermesWebsite}app_examples/#prep-commands`,
 }

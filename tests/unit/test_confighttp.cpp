@@ -9,7 +9,47 @@
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/network.h>
+#include <src/utility.h>
+#include <stdexcept>
 #include <unordered_map>
+
+TEST(StreamInfoTest, TheScreenIsNullWithoutAModeAndAnUnknownRateIsZero) {
+  EXPECT_TRUE(confighttp::describe_screen(std::nullopt).is_null());
+  EXPECT_EQ(
+    confighttp::describe_screen(platf::screen_mode_t {2560, 1440, 60}),
+    (nlohmann::json {{"width", 2560}, {"height", 1440}, {"refresh_hz", 60}})
+  );
+  EXPECT_EQ(confighttp::describe_screen(platf::screen_mode_t {1920, 1080, 0}).at("refresh_hz"), 0);
+}
+
+TEST(ConfigFileTextTest, WhatIsSavedReadsBackTheSame) {
+  const auto commands = nlohmann::json::array({nlohmann::json::object({{"do", "led '#ff0000' ]"}, {"undo", "[ \"x\" #"}, {"elevated", false}})});
+  const auto text = confighttp::config_file_text(nlohmann::json::object({
+    {"sunshine_name", "  Den "},
+    {"hestia_browser_webtransport_keys", "[04ab, 04cd] \t"},
+    {"adapter_name", "   "},
+    {"global_prep_cmd", commands},
+    {"key_repeat_frequency", 30.5},
+    {"port", 48000},
+    {"ds5_inputtino_randomize_mac", "disabled"},
+    {"audio_sink", ""},
+    {"output_name", nullptr},
+  }));
+  const auto vars = config::parse_config(text);
+  EXPECT_EQ(vars.size(), 6U);
+  EXPECT_EQ(vars.at("sunshine_name"), "Den");
+  EXPECT_EQ(vars.at("hestia_browser_webtransport_keys"), "[04ab, 04cd]");
+  EXPECT_EQ(nlohmann::json::parse(vars.at("global_prep_cmd")), commands);
+  EXPECT_EQ(vars.at("key_repeat_frequency"), "30.5");
+  EXPECT_EQ(vars.at("port"), "48000");
+  EXPECT_EQ(vars.at("virtualhid_randomize_mac"), "disabled");
+}
+
+TEST(ConfigFileTextTest, AValueTheFileCannotHoldIsRefused) {
+  for (const auto *value : {"Den #2", "#2", "[Den", "[Den] PC", "Den\nport = 1"}) {
+    EXPECT_THROW(confighttp::config_file_text(nlohmann::json::object({{"sunshine_name", value}})), std::runtime_error) << value;
+  }
+}
 
 TEST(GameModeLocalTokenOriginTest, AllowsOnlyPcAndLanAddresses) {
   EXPECT_TRUE(confighttp::local_api_token_origin_allowed("127.0.0.1"));
@@ -89,6 +129,21 @@ TEST_F(PreflightTest, ShapeIsWellFormed) {
 
   // `ready` must be the negation of "any check failed".
   ASSERT_EQ(preflight["ready"].get<bool>(), !any_fail);
+}
+
+TEST(WebTransportStatusTest, SaysWhetherThisBuildIncludesIt) {
+  const auto saved = config::nvhttp.webtransport_port;
+  const auto restore = util::fail_guard([saved] { config::nvhttp.webtransport_port = saved; });
+
+  config::nvhttp.webtransport_port = 0;
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  EXPECT_EQ(confighttp::webtransport_status_json(), nlohmann::json({{"state", "off"}, {"port", 0}}));
+#else
+  const nlohmann::json unsupported {{"state", "unsupported"}, {"port", 0}};
+  EXPECT_EQ(confighttp::webtransport_status_json(), unsupported);
+  config::nvhttp.webtransport_port = 48003;
+  EXPECT_EQ(confighttp::webtransport_status_json(), unsupported);
+#endif
 }
 
 // The config response reports host state (virtual-display readiness, whether

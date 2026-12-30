@@ -14,6 +14,111 @@ const config = ref(props.config)
 
 <template>
   <div class="config-page">
+    <h2 class="config-heading">{{ $t('config.section_encoder') }}</h2>
+
+    <!-- Encoder -->
+    <div class="mb-3">
+      <label for="encoder" class="form-label">{{ $t('config.encoder') }}</label>
+      <select id="encoder" class="form-select" v-model="config.encoder">
+        <option value="">{{ $t('_common.autodetect') }}</option>
+        <PlatformLayout :platform="platform">
+          <template #linux>
+            <option value="nvenc">NVIDIA NVENC</option>
+            <option value="vaapi">VA-API</option>
+            <option value="vulkan">{{ $t('config.encoder_vulkan') }}</option>
+          </template>
+        </PlatformLayout>
+        <option value="software">{{ $t('config.encoder_software') }}</option>
+      </select>
+      <div class="form-text">{{ $t('config.encoder_desc') }}</div>
+      <div v-if="config.encoder === 'vulkan'" class="form-text">{{ $t('config.encoder_vulkan_desc') }}</div>
+    </div>
+
+    <!-- Capture -->
+    <div class="mb-3">
+      <label for="capture" class="form-label">{{ $t('config.capture') }}</label>
+      <select id="capture" class="form-select" v-model="config.capture">
+        <option value="">{{ $t('_common.autodetect') }}</option>
+        <PlatformLayout :platform="platform">
+          <template #linux>
+            <option value="nvfbc">NvFBC</option>
+            <option value="wlr">wlroots</option>
+            <option value="kms">KMS</option>
+            <option value="x11">X11</option>
+          </template>
+        </PlatformLayout>
+      </select>
+      <div class="form-text">{{ $t('config.capture_desc') }}</div>
+    </div>
+
+    <!-- Strict GPU-only streaming (beta) -->
+    <Checkbox class="mb-3"
+              id="strict_gpu_only"
+              locale-prefix="config"
+              v-model="config.strict_gpu_only"
+              default="false"
+    ></Checkbox>
+
+    <!-- Ignore Encoder Probe Failure -->
+    <Checkbox class="mb-3"
+              id="ignore_encoder_probe_failure"
+              locale-prefix="config"
+              v-model="config.ignore_encoder_probe_failure"
+              default="false"
+    ></Checkbox>
+
+    <h2 class="config-heading">{{ $t('config.section_formats') }}</h2>
+
+    <!-- HEVC Support -->
+    <div class="mb-3">
+      <label for="hevc_mode" class="form-label">{{ $t('config.hevc_mode') }}</label>
+      <select id="hevc_mode" class="form-select" v-model="config.hevc_mode">
+        <option value="0">{{ $t('config.hevc_mode_0') }}</option>
+        <option value="1">{{ $t('config.hevc_mode_1') }}</option>
+        <option value="2">{{ $t('config.hevc_mode_2') }}</option>
+        <option value="3">{{ $t('config.hevc_mode_3') }}</option>
+      </select>
+      <div class="form-text">{{ $t('config.hevc_mode_desc') }}</div>
+    </div>
+
+    <!-- AV1 Support -->
+    <div class="mb-3">
+      <label for="av1_mode" class="form-label">{{ $t('config.av1_mode') }}</label>
+      <select id="av1_mode" class="form-select" v-model="config.av1_mode">
+        <option value="0">{{ $t('config.av1_mode_0') }}</option>
+        <option value="1">{{ $t('config.av1_mode_1') }}</option>
+        <option value="2">{{ $t('config.av1_mode_2') }}</option>
+        <option value="3">{{ $t('config.av1_mode_3') }}</option>
+      </select>
+      <div class="form-text">{{ $t('config.av1_mode_desc') }}</div>
+    </div>
+
+    <Checkbox v-if="platform === 'linux'"
+              class="mb-3"
+              id="hevc_hdr10plus"
+              locale-prefix="config"
+              v-model="config.hevc_hdr10plus"
+              default="false"
+    ></Checkbox>
+
+    <Checkbox v-if="platform === 'linux'"
+              class="mb-3"
+              id="hevc_dolby_vision"
+              locale-prefix="config"
+              v-model="config.hevc_dolby_vision"
+              default="false"
+    ></Checkbox>
+
+    <!-- Experimental PyroWave codec -->
+    <Checkbox class="mb-3"
+              id="pyrowave"
+              locale-prefix="config"
+              v-model="config.pyrowave"
+              default="false"
+    ></Checkbox>
+
+    <h2 class="config-heading">{{ $t('config.section_loss') }}</h2>
+
     <!-- FEC Percentage -->
     <div class="mb-3">
       <label for="fec_percentage" class="form-label">{{ $t('config.fec_percentage') }}</label>
@@ -36,12 +141,14 @@ const config = ref(props.config)
       <div class="form-text">{{ $t('config.adaptive_fec_max_percentage_desc') }}</div>
     </div>
 
-    <!-- Quantization Parameter -->
-    <div class="mb-3">
-      <label for="qp" class="form-label">{{ $t('config.qp') }}</label>
-      <input type="number" class="form-control" id="qp" placeholder="28" v-model="config.qp" />
-      <div class="form-text">{{ $t('config.qp_desc') }}</div>
-    </div>
+    <h2 class="config-heading">{{ $t('config.section_quality') }}</h2>
+    <!-- Limit Framerate -->
+    <Checkbox class="mb-3"
+              id="limit_framerate"
+              locale-prefix="config"
+              v-model="config.limit_framerate"
+              default="true"
+    ></Checkbox>
 
     <!-- Min Threads -->
     <div class="mb-3">
@@ -50,13 +157,14 @@ const config = ref(props.config)
       <div class="form-text">{{ $t('config.min_threads_desc') }}</div>
     </div>
 
-    <!-- Limit Framerate -->
-    <Checkbox class="mb-3"
-              id="limit_framerate"
-              locale-prefix="config"
-              v-model="config.limit_framerate"
-              default="true"
-    ></Checkbox>
+    <!-- Quantization Parameter -->
+    <div class="mb-3">
+      <label for="qp" class="form-label">{{ $t('config.qp') }}</label>
+      <input type="number" class="form-control" id="qp" placeholder="28" v-model="config.qp" />
+      <div class="form-text">{{ $t('config.qp_desc') }}</div>
+    </div>
+
+    <h2 class="config-heading">{{ $t('config.section_older') }}</h2>
 
     <!-- ENVVAR compatibility mode -->
     <Checkbox class="mb-3"
@@ -73,106 +181,6 @@ const config = ref(props.config)
               v-model="config.legacy_ordering"
               default="false"
     ></Checkbox>
-
-    <!-- Ignore Encoder Probe Failure -->
-    <Checkbox class="mb-3"
-              id="ignore_encoder_probe_failure"
-              locale-prefix="config"
-              v-model="config.ignore_encoder_probe_failure"
-              default="false"
-    ></Checkbox>
-
-    <!-- Experimental PyroWave codec -->
-    <Checkbox class="mb-3"
-              id="pyrowave"
-              locale-prefix="config"
-              v-model="config.pyrowave"
-              default="false"
-    ></Checkbox>
-
-    <!-- Strict GPU-only streaming (beta) -->
-    <Checkbox class="mb-3"
-              id="strict_gpu_only"
-              locale-prefix="config"
-              v-model="config.strict_gpu_only"
-              default="false"
-    ></Checkbox>
-
-    <!-- HEVC Support -->
-    <div class="mb-3">
-      <label for="hevc_mode" class="form-label">{{ $t('config.hevc_mode') }}</label>
-      <select id="hevc_mode" class="form-select" v-model="config.hevc_mode">
-        <option value="0">{{ $t('config.hevc_mode_0') }}</option>
-        <option value="1">{{ $t('config.hevc_mode_1') }}</option>
-        <option value="2">{{ $t('config.hevc_mode_2') }}</option>
-        <option value="3">{{ $t('config.hevc_mode_3') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.hevc_mode_desc') }}</div>
-    </div>
-
-    <Checkbox v-if="platform === 'linux'"
-              class="mb-3"
-              id="hevc_hdr10plus"
-              locale-prefix="config"
-              v-model="config.hevc_hdr10plus"
-              default="false"
-    ></Checkbox>
-
-    <Checkbox v-if="platform === 'linux'"
-              class="mb-3"
-              id="hevc_dolby_vision"
-              locale-prefix="config"
-              v-model="config.hevc_dolby_vision"
-              default="false"
-    ></Checkbox>
-
-    <!-- AV1 Support -->
-    <div class="mb-3">
-      <label for="av1_mode" class="form-label">{{ $t('config.av1_mode') }}</label>
-      <select id="av1_mode" class="form-select" v-model="config.av1_mode">
-        <option value="0">{{ $t('config.av1_mode_0') }}</option>
-        <option value="1">{{ $t('config.av1_mode_1') }}</option>
-        <option value="2">{{ $t('config.av1_mode_2') }}</option>
-        <option value="3">{{ $t('config.av1_mode_3') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.av1_mode_desc') }}</div>
-    </div>
-
-    <!-- Capture -->
-    <div class="mb-3">
-      <label for="capture" class="form-label">{{ $t('config.capture') }}</label>
-      <select id="capture" class="form-select" v-model="config.capture">
-        <option value="">{{ $t('_common.autodetect') }}</option>
-        <PlatformLayout :platform="platform">
-          <template #linux>
-            <option value="nvfbc">NvFBC</option>
-            <option value="wlr">wlroots</option>
-            <option value="kms">KMS</option>
-            <option value="x11">X11</option>
-          </template>
-        </PlatformLayout>
-      </select>
-      <div class="form-text">{{ $t('config.capture_desc') }}</div>
-    </div>
-
-    <!-- Encoder -->
-    <div class="mb-3">
-      <label for="encoder" class="form-label">{{ $t('config.encoder') }}</label>
-      <select id="encoder" class="form-select" v-model="config.encoder">
-        <option value="">{{ $t('_common.autodetect') }}</option>
-        <PlatformLayout :platform="platform">
-          <template #linux>
-            <option value="nvenc">NVIDIA NVENC</option>
-            <option value="vaapi">VA-API</option>
-            <option value="vulkan">{{ $t('config.encoder_vulkan') }}</option>
-          </template>
-        </PlatformLayout>
-        <option value="software">{{ $t('config.encoder_software') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.encoder_desc') }}</div>
-      <div v-if="config.encoder === 'vulkan'" class="form-text">{{ $t('config.encoder_vulkan_desc') }}</div>
-    </div>
-
   </div>
 </template>
 

@@ -6,6 +6,8 @@
   #include <array>
   #include <atomic>
   #include <chrono>
+  #include <cmath>
+  #include <csignal>
   #include <filesystem>
   #include <fstream>
   #include <future>
@@ -13,10 +15,16 @@
   #include <map>
   #include <optional>
   #include <pulse/simple.h>
+  #include <src/audio.h>
+  #include <src/globals.h>
   #include <src/platform/linux/clipboard_process.h>
   #include <src/platform/linux/session_audio.h>
+  #include <sys/socket.h>
   #include <sys/stat.h>
+  #include <sys/un.h>
   #include <thread>
+  #include <unistd.h>
+  #include <utility>
 
 namespace {
   namespace fs = std::filesystem;
@@ -152,6 +160,108 @@ namespace {
         }
       }
       return current;
+    }
+
+    // The default sink has a moment without a name while others are removed.
+    std::string output_becomes(const audio::server_t &server, const std::string &sink) {
+      std::string current;
+      for (const auto deadline = std::chrono::steady_clock::now() + 3s; std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(20ms)) {
+        current = query(server, "info").value("default_sink_name", "");
+        if (current == sink) {
+          break;
+        }
+      }
+      return current;
+    }
+
+    // The control of the host's sound server that every shared stream uses.
+    static std::unique_ptr<platf::audio_control_t> host_control(const audio::server_t &host) {
+      setenv("PULSE_SERVER", host.pulse_server().c_str(), 1);
+      return platf::audio_control();
+    }
+
+    static std::unique_ptr<platf::mic_t> record_host(platf::audio_control_t &control) {
+      return control.microphone(platf::speaker::map_stereo, 2, 48000, 480);
+    }
+
+    // Reads up to 4 s for a loud sample. The last result is left in result.
+    static bool hears_sound(platf::mic_t &capture, platf::capture_e &result) {
+      std::vector<float> samples(960);
+      for (int i = 0; i < 400; ++i) {
+        result = capture.sample(samples);
+        if (result != platf::capture_e::ok) {
+          return false;
+        }
+        if (std::ranges::any_of(samples, [](float value) {
+              return std::abs(value) > 0.1f;
+            })) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // Loud 1 kHz on the default sink while it lives.
+    class tone_t {
+    public:
+      explicit tone_t(const audio::server_t &host) {
+        constexpr pa_sample_spec format {.format = PA_SAMPLE_S16LE, .rate = 48000, .channels = 1};
+        player.reset(pa_simple_new(host.pulse_server().c_str(), "game", PA_STREAM_PLAYBACK, nullptr, "sound", &format, nullptr, nullptr, nullptr));
+        EXPECT_TRUE(player);
+        playing = player != nullptr;
+        thread = std::thread {[this] {
+          std::array<std::int16_t, 960> samples;
+          for (std::size_t i = 0; i < samples.size(); ++i) {
+            samples[i] = i / 24 % 2 ? 8000 : -8000;
+          }
+          while (playing && pa_simple_write(player.get(), samples.data(), sizeof samples, nullptr) == 0) {}
+        }};
+      }
+
+      ~tone_t() {
+        playing = false;
+        thread.join();
+      }
+
+    private:
+      std::unique_ptr<pa_simple, decltype(&pa_simple_free)> player {nullptr, pa_simple_free};
+      std::atomic_bool playing;
+      std::thread thread;
+    };
+
+    static pid_t process_of(const audio::server_t &server) {
+      sockaddr_un address {.sun_family = AF_UNIX};
+      const auto remote = server.pipewire_remote();
+      remote.copy(address.sun_path, sizeof address.sun_path - 1);
+      const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      ucred peer {};
+      socklen_t size = sizeof peer;
+      EXPECT_EQ(connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address), 0);
+      EXPECT_EQ(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size), 0);
+      close(fd);
+      return peer.pid;
+    }
+
+    void stop_session_manager(const audio::server_t &server) {
+      for (const auto &client : query(server, "list", "clients")) {
+        const auto &props = client.at("properties");
+        if (props.value("application.process.binary", "") == "wireplumber") {
+          kill(std::stoi(props.at("application.process.id").get<std::string>()), SIGKILL);
+        }
+      }
+      for (int i = 0; i < 100 && query(server, "info").at("default_sink_name") != "@DEFAULT_SINK@"; ++i) {
+        std::this_thread::sleep_for(20ms);
+      }
+      ASSERT_EQ(query(server, "info").at("default_sink_name"), "@DEFAULT_SINK@");
+    }
+
+    std::vector<std::string> sinks(const audio::server_t &server) {
+      std::vector<std::string> names;
+      for (const auto &sink : query(server, "list", "sinks")) {
+        names.push_back(sink.at("name"));
+      }
+      std::ranges::sort(names);
+      return names;
     }
 
     fs::path root;
@@ -350,6 +460,366 @@ namespace {
       (first_leaves_first ? second : first).reset();
       EXPECT_EQ(input_becomes(*host, "source-other"), "source-other");
     }
+  }
+
+  TEST_F(SessionAudioLiveTest, ASharedStreamHearsTheHostAgainAfterItsServerRestarts) {
+    const std::vector<std::string> shared {"sink-host", "sink-sunshine-stereo", "sink-sunshine-surround51", "sink-sunshine-surround71"};
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    auto control = host_control(*host);
+    ASSERT_TRUE(control);
+    const auto sink = control->sink_info();
+    ASSERT_TRUE(sink && sink->null);
+    EXPECT_EQ(sink->host, "sink-host");
+    ASSERT_EQ(control->set_sink(sink->null->stereo), 0);
+    auto capture = record_host(*control);
+    ASSERT_TRUE(capture);
+    platf::capture_e result;
+    {
+      const tone_t tone {*host};
+      EXPECT_TRUE(hears_sound(*capture, result));
+    }
+
+    for (int restart = 0; restart < 2; ++restart) {
+      host.reset();
+      while (hears_sound(*capture, result)) {}
+      EXPECT_EQ(result, platf::capture_e::reinit);
+      capture.reset();
+      EXPECT_FALSE(record_host(*control));
+
+      host = start_host();
+      ASSERT_TRUE(host);
+      capture = record_host(*control);
+      ASSERT_TRUE(capture);
+      EXPECT_EQ(sinks(*host), shared);
+      EXPECT_EQ(query(*host, "info").at("default_sink_name"), sink->null->stereo);
+      const tone_t tone {*host};
+      EXPECT_TRUE(hears_sound(*capture, result));
+    }
+
+    // The end of the stream leaves the host as it was.
+    capture.reset();
+    EXPECT_EQ(control->set_sink(sink->host), 0);
+    control.reset();
+    EXPECT_EQ(sinks(*host), std::vector<std::string> {"sink-host"});
+    EXPECT_EQ(query(*host, "info").at("default_sink_name"), "sink-host");
+  }
+
+  TEST_F(SessionAudioLiveTest, AStreamThatEndsAfterTheServerRestartedPutsTheHostsSinkBack) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    auto control = host_control(*host);
+    ASSERT_TRUE(control);
+    const auto sink = control->sink_info();
+    ASSERT_TRUE(sink && sink->null);
+    ASSERT_EQ(control->set_sink(sink->null->stereo), 0);
+    host.reset();
+    host = start_host();
+    ASSERT_TRUE(host);
+    EXPECT_EQ(control->set_sink(sink->host), 0);
+    control.reset();
+    EXPECT_EQ(sinks(*host), std::vector<std::string> {"sink-host"});
+    EXPECT_EQ(query(*host, "info").at("default_sink_name"), "sink-host");
+  }
+
+  TEST_F(SessionAudioLiveTest, ARestartKeepsRecordingTheSameSinkOfTheHost) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    auto control = host_control(*host);
+    ASSERT_TRUE(control);
+    ASSERT_TRUE(control->sink_info());
+    ASSERT_TRUE(record_host(*control));
+
+    // Back with another sink first, as while its devices are still starting.
+    const auto path = fs::path {std::getenv("XDG_RUNTIME_DIR")}.string();
+    host.reset();
+    host = audio::start(path, "sink-other", 2, "source-host");
+    ASSERT_TRUE(host);
+    EXPECT_FALSE(record_host(*control));
+    output_of("/usr/bin/pactl", {"--server", host->pulse_server().c_str(), "load-module", "module-null-sink", "sink_name=sink-host"});
+    EXPECT_TRUE(record_host(*control));
+  }
+
+  TEST_F(SessionAudioLiveTest, ASinkThatStaysAwayAfterARestartIsNotWaitedForForever) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    auto control = host_control(*host);
+    ASSERT_TRUE(control);
+    ASSERT_TRUE(control->sink_info());
+    ASSERT_TRUE(record_host(*control));
+
+    const auto path = fs::path {std::getenv("XDG_RUNTIME_DIR")}.string();
+    host.reset();
+    host = audio::start(path, "sink-other", 2, "source-host");
+    ASSERT_TRUE(host);
+    std::unique_ptr<platf::mic_t> capture;
+    const auto asked = std::chrono::steady_clock::now();
+    while (!(capture = record_host(*control)) && std::chrono::steady_clock::now() - asked < 15s) {
+      std::this_thread::sleep_for(500ms);
+    }
+    EXPECT_GT(std::chrono::steady_clock::now() - asked, 9s);
+    ASSERT_TRUE(capture);
+    const tone_t tone {*host};
+    platf::capture_e result;
+    EXPECT_TRUE(hears_sound(*capture, result));
+    // The client hears it, so it is not reported as playing elsewhere.
+    EXPECT_EQ(control->streams_playing_elsewhere("sink-host"), std::vector<std::string> {});
+  }
+
+  TEST_F(SessionAudioLiveTest, AStreamThatStartsWithoutAServerGetsSoundOnceItIsThere) {
+    for (const bool display_change : {false, true}) {
+      auto host = start_host();
+      ASSERT_TRUE(host);
+      setenv("PULSE_SERVER", host->pulse_server().c_str(), 1);
+      host.reset();
+      if (display_change) {
+        ::audio::hold_host_sink();
+      }
+
+      auto packets = mail::man->queue<::audio::packet_t>(mail::audio_packets);
+      auto session = std::make_shared<safe::mail_raw_t>();
+      auto stream = std::async(std::launch::async, [&] {
+        ::audio::capture(session, {.packetDuration = 5, .channels = 2, .mask = 0x3}, nullptr);
+      });
+      EXPECT_FALSE(packets->pop(1s));
+      host = start_host();
+      EXPECT_TRUE(packets->pop(8s)) << "display change: " << display_change;
+      if (host) {
+        EXPECT_EQ(output_becomes(*host, "sink-sunshine-stereo"), "sink-sunshine-stereo");
+      }
+      session->event<bool>(mail::shutdown)->raise(true);
+      stream.get();
+      ::audio::release_host_sink();
+      if (host) {
+        // The hold is released on a thread of its own.
+        for (int i = 0; i < 100 && sinks(*host).size() > 1; ++i) {
+          std::this_thread::sleep_for(20ms);
+        }
+        EXPECT_EQ(sinks(*host), std::vector<std::string> {"sink-host"});
+        EXPECT_EQ(output_becomes(*host, "sink-host"), "sink-host");
+      }
+    }
+  }
+
+  TEST_F(SessionAudioLiveTest, AStreamThatStartsBeforeTheSessionManagerGetsSoundOnceItIsThere) {
+    for (const bool held : {false, true}) {
+      auto host = start_host();
+      ASSERT_TRUE(host);
+      setenv("PULSE_SERVER", host->pulse_server().c_str(), 1);
+      stop_session_manager(*host);
+      auto context = held ? ::audio::get_audio_ctx_ref() : ::audio::audio_ctx_ref_t {};
+
+      auto packets = mail::man->queue<::audio::packet_t>(mail::audio_packets);
+      auto session = std::make_shared<safe::mail_raw_t>();
+      auto stream = std::async(std::launch::async, [&] {
+        ::audio::capture(session, {.packetDuration = 5, .channels = 2, .mask = 0x3}, nullptr);
+      });
+      EXPECT_FALSE(packets->pop(1s));
+      host.reset();
+      host = start_host();
+      EXPECT_TRUE(packets->pop(8s)) << "held: " << held;
+      if (host) {
+        EXPECT_EQ(output_becomes(*host, "sink-sunshine-stereo"), "sink-sunshine-stereo");
+      }
+      session->event<bool>(mail::shutdown)->raise(true);
+      stream.get();
+      if (host && !held) {
+        EXPECT_EQ(output_becomes(*host, "sink-host"), "sink-host");
+      }
+    }
+  }
+
+  TEST_F(SessionAudioLiveTest, AMissingConfiguredSinkDoesNotMoveTheHostsSoundAtEveryTry) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    setenv("PULSE_SERVER", host->pulse_server().c_str(), 1);
+    const auto virtual_sink = [&]() {
+      for (const auto &sink : query(*host, "list", "sinks")) {
+        if (sink.at("name") == "sink-sunshine-stereo") {
+          return sink.at("index").get<int>();
+        }
+      }
+      return -1;
+    };
+
+    const auto configured = std::exchange(config::audio.sink, "sink-late");
+    auto packets = mail::man->queue<::audio::packet_t>(mail::audio_packets);
+    auto session = std::make_shared<safe::mail_raw_t>();
+    auto stream = std::async(std::launch::async, [&] {
+      ::audio::capture(session, {.packetDuration = 5, .channels = 2, .mask = 0x3}, nullptr);
+    });
+    EXPECT_FALSE(packets->pop(1s));
+    const auto before = virtual_sink();
+    EXPECT_GE(before, 0);
+    EXPECT_EQ(output_becomes(*host, "sink-sunshine-stereo"), "sink-sunshine-stereo");
+
+    auto control = host_control(*host);
+    EXPECT_TRUE(control && control->create_session_sink("sink-late", platf::speaker::map_stereo, 2));
+    EXPECT_TRUE(packets->pop(8s));
+    EXPECT_EQ(virtual_sink(), before);
+
+    session->event<bool>(mail::shutdown)->raise(true);
+    stream.get();
+    config::audio.sink = configured;
+    EXPECT_EQ(output_becomes(*host, "sink-host"), "sink-host");
+  }
+
+  TEST_F(SessionAudioLiveTest, ARestartWithoutASessionManagerDoesNotHoldUpTheStream) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    auto control = host_control(*host);
+    ASSERT_TRUE(control);
+    ASSERT_TRUE(control->sink_info());
+    ASSERT_TRUE(record_host(*control));
+    host.reset();
+    host = start_host();
+    ASSERT_TRUE(host);
+    stop_session_manager(*host);
+    const auto asked = std::chrono::steady_clock::now();
+    EXPECT_FALSE(record_host(*control));
+    EXPECT_LT(std::chrono::steady_clock::now() - asked, 5s);
+  }
+
+  TEST_F(SessionAudioLiveTest, ARequestEndsWhenTheServerDiesBeforeItAnswers) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    std::shared_ptr<platf::audio_control_t> control = host_control(*host);
+    ASSERT_TRUE(control);
+    const auto server = process_of(*host);
+    ASSERT_GT(server, 0);
+    ASSERT_EQ(kill(server, SIGSTOP), 0);
+    std::packaged_task<void()> request {[control] {
+      control->streams_playing_elsewhere("sink-host");
+    }};
+    auto answered = request.get_future();
+    std::thread asking {std::move(request)};
+    EXPECT_EQ(answered.wait_for(200ms), std::future_status::timeout);
+    kill(server, SIGKILL);
+    if (answered.wait_for(3s) == std::future_status::ready) {
+      asking.join();
+    } else {
+      asking.detach();
+      FAIL() << "still waiting for a server that is gone";
+    }
+  }
+
+  TEST_F(SessionAudioLiveTest, AStreamEndsInTimeWhenTheServerStopsAnswering) {
+    // Hermes gives a session 10 s to end and then ends itself.
+    constexpr auto limit = 8s;
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    setenv("PULSE_SERVER", host->pulse_server().c_str(), 1);
+    const auto server = process_of(*host);
+    ASSERT_GT(server, 0);
+    auto packets = mail::man->queue<::audio::packet_t>(mail::audio_packets);
+
+    for (const bool own_server : {false, true}) {
+      ::audio::config_t config {.packetDuration = 5, .channels = 2, .mask = 0x3};
+      if (own_server) {
+        config.session_sink = "sink-host";
+        config.session_server = host->pulse_server();
+      }
+      auto session = std::make_shared<safe::mail_raw_t>();
+      auto stream = std::async(std::launch::async, [&] {
+        ::audio::capture(session, config, nullptr);
+      });
+      const bool streaming = packets->pop(5s).has_value();
+      EXPECT_TRUE(streaming);
+
+      EXPECT_EQ(kill(server, SIGSTOP), 0);
+      std::this_thread::sleep_for(500ms);
+      session->event<bool>(mail::shutdown)->raise(true);
+      EXPECT_EQ(stream.wait_for(limit), std::future_status::ready) << "own server: " << own_server;
+      kill(server, SIGCONT);
+      stream.get();
+    }
+  }
+
+  TEST_F(SessionAudioLiveTest, AServerThatNeverAnswersIsGivenUpInTime) {
+    // Accepts connections, which the kernel does on its own, and says nothing.
+    const auto path = (root / "silent").string();
+    sockaddr_un address {.sun_family = AF_UNIX};
+    path.copy(address.sun_path, sizeof address.sun_path - 1);
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_EQ(bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof address), 0);
+    ASSERT_EQ(listen(fd, 8), 0);
+    setenv("PULSE_SERVER", ("unix:" + path).c_str(), 1);
+
+    auto asked = std::chrono::steady_clock::now();
+    EXPECT_FALSE(platf::audio_control());
+    EXPECT_LT(std::chrono::steady_clock::now() - asked, 6s);
+    asked = std::chrono::steady_clock::now();
+    EXPECT_FALSE(audio::microphone("unix:" + path, "sink-host", platf::speaker::map_stereo, 2, 48000, 480));
+    EXPECT_LT(std::chrono::steady_clock::now() - asked, 6s);
+
+    // Several streams that start then end in time as well.
+    std::vector<std::shared_ptr<safe::mail_raw_t>> sessions;
+    std::vector<std::future<void>> streams;
+    for (int i = 0; i < 3; ++i) {
+      sessions.push_back(std::make_shared<safe::mail_raw_t>());
+      streams.push_back(std::async(std::launch::async, [session = sessions.back()] {
+        ::audio::capture(session, {.packetDuration = 5, .channels = 2, .mask = 0x3}, nullptr);
+      }));
+    }
+    std::this_thread::sleep_for(200ms);
+    asked = std::chrono::steady_clock::now();
+    for (const auto &session : sessions) {
+      session->event<bool>(mail::shutdown)->raise(true);
+    }
+    for (auto &stream : streams) {
+      stream.get();
+    }
+    EXPECT_LT(std::chrono::steady_clock::now() - asked, 6s);
+    close(fd);
+  }
+
+  TEST_F(SessionAudioLiveTest, SoundAndTheHostsSinkComeBackWithAServerThatHung) {
+    auto host = start_host();
+    ASSERT_TRUE(host);
+    auto control = host_control(*host);
+    ASSERT_TRUE(control);
+    const auto sink = control->sink_info();
+    ASSERT_TRUE(sink && sink->null);
+    ASSERT_EQ(control->set_sink(sink->null->stereo), 0);
+    auto capture = record_host(*control);
+    ASSERT_TRUE(capture);
+    const auto server = process_of(*host);
+    ASSERT_GT(server, 0);
+    const tone_t tone {*host};
+    platf::capture_e result;
+    ASSERT_TRUE(hears_sound(*capture, result));
+
+    ASSERT_EQ(kill(server, SIGSTOP), 0);
+    const auto stopped = std::chrono::steady_clock::now();
+    control->streams_playing_elsewhere("sink-host");
+    EXPECT_LT(std::chrono::steady_clock::now() - stopped, 4s);
+    kill(server, SIGCONT);
+
+    // The recording goes on, and the next request connects again.
+    std::vector<float> samples(960);
+    for (const auto deadline = std::chrono::steady_clock::now() + 5s; capture->sample(samples) == platf::capture_e::timeout && std::chrono::steady_clock::now() < deadline;) {}
+    EXPECT_TRUE(hears_sound(*capture, result));
+    control->streams_playing_elsewhere("sink-host");
+    EXPECT_TRUE(control->is_sink_available("sink-host"));
+    EXPECT_TRUE(control->create_session_sink("sink-session", platf::speaker::map_stereo, 2));
+    EXPECT_TRUE(control->is_sink_available("sink-session"));
+    control->remove_session_sink("sink-session");
+    capture.reset();
+    EXPECT_EQ(control->set_sink(sink->host), 0);
+    control.reset();
+    EXPECT_EQ(sinks(*host), std::vector<std::string> {"sink-host"});
+    EXPECT_EQ(query(*host, "info").at("default_sink_name"), "sink-host");
+  }
+
+  TEST_F(SessionAudioLiveTest, ASessionsOwnServerIsNotWaitedFor) {
+    auto server = audio::start(directory("own").string(), "sink-session-own", 2, "");
+    ASSERT_TRUE(server);
+    auto capture = audio::microphone(server->pulse_server(), "sink-session-own", platf::speaker::map_stereo, 2, 48000, 480);
+    ASSERT_TRUE(capture);
+    server.reset();
+    platf::capture_e result;
+    EXPECT_FALSE(hears_sound(*capture, result));
+    EXPECT_EQ(result, platf::capture_e::error);
   }
 
   TEST_F(SessionAudioLiveTest, AHostWithoutPipeWireOffersNoMicrophone) {

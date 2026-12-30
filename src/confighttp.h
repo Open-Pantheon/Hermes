@@ -6,6 +6,7 @@
 
 // standard includes
 #include <functional>
+#include <optional>
 #include <chrono>
 #include <string>
 #include <unordered_map>
@@ -15,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 // local includes
+#include "platform/common.h"
 #include "thread_safe.h"
 
 #define WEB_DIR HERMES_ASSETS_DIR "/web/"
@@ -34,6 +36,15 @@ namespace confighttp {
    */
   nlohmann::json hestia_preflight_json();
 
+  /// The "screen" of GET /api/hestia/v1/stream/info: null without a mode.
+  nlohmann::json describe_screen(const std::optional<platf::screen_mode_t> &mode);
+
+  /**
+   * @brief Whether a Hestia client's session/prepare request can be honored.
+   * @param error Why not, for the client.
+   */
+  bool validate_hestia_session_prepare(const nlohmann::json &request, std::string &error);
+
   /**
    * @brief The Hestia extension capabilities document.
    *
@@ -43,6 +54,11 @@ namespace confighttp {
    * allow - and every shipped Hestia rejected the whole document for it.
    */
   nlohmann::json hestia_capabilities_json();
+
+  /**
+   * @brief Whether the WebTransport listener for Hestia runs, and if not, why.
+   */
+  nlohmann::json webtransport_status_json();
 
   /**
    * @brief The fields the Web UI's config response computes for itself:
@@ -64,6 +80,13 @@ namespace confighttp {
    * @return @p response, for chaining.
    */
   nlohmann::json &overlay_config_file(nlohmann::json &response, const std::unordered_map<std::string, std::string> &file_values);
+
+  /**
+   * @brief The text of hermes.conf for the settings the Web UI posts.
+   * @details Blanks around a value are dropped, and empty values are left out.
+   * @throws std::runtime_error when a value would not read back as it was given.
+   */
+  std::string config_file_text(const nlohmann::json &settings);
 
   /**
    * @brief Whether an address may authenticate with the Game Mode local token.

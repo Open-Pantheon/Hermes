@@ -4,8 +4,14 @@
  */
 #include "../tests_common.h"
 
+#include <filesystem>
+#include <fstream>
+#include <src/config.h>
 #include <src/hdr_notice.h>
+#include <src/nvhttp.h>
 #include <src/process.h>
+#include <string>
+#include <unistd.h>
 
 TEST(ProcessSessionRoute, VirtualDisplayRequestIsExplicitPolicy) {
   proc::ctx_t app {};
@@ -87,6 +93,90 @@ TEST(ProcessSessionRoute, ClientScaleWinsUnlessTheAppForcesIt) {
   EXPECT_EQ(scale.source, proc::scale_factor_source_e::app_forced);
 }
 
+namespace {
+  class VirtualDisplayMode: public testing::Test {
+  protected:
+    void SetUp() override {
+      config::video.double_refreshrate = false;
+      config::video.default_scale_factor = 100;
+      app.scale_factor = 100;
+      launch.width = 1920;
+      launch.height = 1080;
+      launch.fps = 60000;
+    }
+
+    void TearDown() override {
+      config::video.double_refreshrate = saved_double;
+      config::video.default_scale_factor = saved_scale;
+    }
+
+    void expect(uint32_t width, uint32_t height, int fps) {
+      const auto mode = proc::virtual_display_mode(app, launch);
+      EXPECT_EQ(mode.width, width);
+      EXPECT_EQ(mode.height, height);
+      EXPECT_EQ(mode.fps, fps);
+    }
+
+    proc::ctx_t app {};
+    rtsp_stream::launch_session_t launch {};
+    const bool saved_double = config::video.double_refreshrate;
+    const int saved_scale = config::video.default_scale_factor;
+  };
+}  // namespace
+
+TEST_F(VirtualDisplayMode, IsWhatTheClientAskedForByDefault) {
+  expect(1920, 1080, 60000);
+  launch.width = 1365;  // Only a scaled size is made even.
+  launch.fps = 90;
+  expect(1365, 1080, 90000);
+  launch.width = launch.height = launch.fps = 0;
+  expect(1920, 1080, 60000);
+}
+
+TEST_F(VirtualDisplayMode, HasTheScaleAndTheDoubledRefreshRate) {
+  config::video.double_refreshrate = true;
+  expect(1920, 1080, 120000);
+  launch.client_scale_factor = 150;
+  expect(2880, 1620, 120000);
+  launch.width = 1366;
+  launch.height = 769;
+  expect(2048, 1152, 120000);
+}
+
+TEST(DisplayRefreshRate, StopsAtTheDriversLimit) {
+  EXPECT_EQ(proc::display_refresh_rate(120000, true, 240), 240000);
+  EXPECT_EQ(proc::display_refresh_rate(144000, true, 240), 240000);
+  // The driver refuses anything faster, and then there is no display at all.
+  EXPECT_EQ(proc::display_refresh_rate(300000, true, 240), 240000);
+  EXPECT_EQ(proc::display_refresh_rate(360000, false, 240), 240000);
+  EXPECT_EQ(proc::display_refresh_rate(59940, false, 240), 59940);
+  EXPECT_EQ(proc::display_refresh_rate(360000, false, 0), 360000);
+  EXPECT_EQ(proc::display_refresh_rate(144000, true, 0), 288000);
+}
+
+TEST_F(VirtualDisplayMode, IsTheSameWhenTheAppIsResumed) {
+  config::video.double_refreshrate = true;
+  launch.client_scale_factor = 150;
+  const auto mode = proc::proc.resumed_display_mode(launch);
+  EXPECT_EQ(mode.width, 2880u);
+  EXPECT_EQ(mode.height, 1620u);
+  EXPECT_EQ(mode.fps, 120000);
+  // A display for this client alone is scaled from these afterwards.
+  EXPECT_EQ(launch.width, 1920);
+  EXPECT_EQ(launch.height, 1080);
+}
+
+TEST(PreparedScaleFactor, IsReadByAResumeAndKeptForTheNextLaunch) {
+  const std::string client = "prepared-scale-test";
+  EXPECT_FALSE(nvhttp::prepared_scale_factor(client));
+  EXPECT_FALSE(nvhttp::prepared_virtual_display(client));
+  nvhttp::store_hestia_session_prepare(client, {.virtual_display = false, .scale_factor = 100});
+  EXPECT_EQ(nvhttp::prepared_scale_factor(client), 100);
+  EXPECT_EQ(nvhttp::prepared_virtual_display(client), false);
+  EXPECT_TRUE(nvhttp::take_hestia_session_prepare(client));
+  EXPECT_FALSE(nvhttp::prepared_scale_factor(client));
+}
+
 TEST(ProcessHdrSetting, OffWinsOverTheClient) {
   for (const bool asked : {false, true}) {
     proc::ctx_t app {};
@@ -100,6 +190,19 @@ TEST(ProcessHdrSetting, OffWinsOverTheClient) {
     proc::apply_hdr_setting(app, launch);
     EXPECT_FALSE(launch.enable_hdr);
     EXPECT_TRUE(launch.force_sdr);
+  }
+}
+
+TEST(ProcessHdrSetting, AResumeTakesTheHdrOfItsDetachedDesktop) {
+  for (const bool desktop : {false, true}) {
+    for (const bool asked : {false, true}) {
+      rtsp_stream::launch_session_t launch {};
+      launch.enable_hdr = asked;
+      proc::follow_detached_hdr(desktop, launch);
+      EXPECT_EQ(launch.enable_hdr, desktop && asked);
+      // A client that asked for HDR may only have a 10-bit format.
+      EXPECT_EQ(launch.force_sdr, !desktop && asked);
+    }
   }
 }
 
@@ -326,4 +429,109 @@ TEST(ProcessSessionRoute, MigrationRenamesSessionType) {
     EXPECT_FALSE(app.contains("session-type"));
   }
   EXPECT_EQ(tree["version"], 7);
+}
+
+TEST(ProcessSessionRoute, OnlyADisplayThatTakesAnotherModeKeepsTheAppUndisturbed) {
+  const auto saved_video = config::video;
+  const auto saved_file = config::stream.file_apps;
+  const auto file = std::filesystem::temp_directory_path() / ("hermes-modes-" + std::to_string(::getpid()) + ".json");
+  std::ofstream {file} << R"({"version": 7, "env": {}, "apps": [
+    {"name": "Host", "uuid": "host", "cmd": "true", "host-session": true},
+    {"name": "Game", "uuid": "game", "cmd": "true", "isolation-method": "gamescope"},
+    {"name": "Desk", "uuid": "desk", "isolation-method": "kwin_virtual"}
+  ]})";
+  config::stream.file_apps = file.string();
+  config::video.virtual_display_backend = "hermes_kms";
+  config::video.hermes_kms_isolated_sessions = true;
+  proc::refresh(config::stream.file_apps);
+
+  const auto answer = [](const std::string &name) {
+    for (const auto &app : proc::proc.get_apps()) {
+      if (app.name == name) {
+        return nvhttp::describe_applied_settings(app.id, {}, true, 100, true)["on_disconnect"].get<std::string>();
+      }
+    }
+    return std::string {"no such app"};
+  };
+  config::video.hermes_kms_session_compositor = "plasma";
+  EXPECT_EQ(answer("Host"), "keeps_app");
+  EXPECT_EQ(answer("Game"), "disturbs_app");
+  EXPECT_EQ(answer("Desk"), "keeps_app");
+  config::video.hermes_kms_session_compositor = "weston";
+  EXPECT_EQ(answer("Desk"), "disturbs_app");
+
+  config::video = saved_video;
+  config::stream.file_apps = saved_file;
+  std::filesystem::remove(file);
+}
+
+TEST(ProcessSessionRoute, OnlyAnAppThatNothingHappensToSurvivesADisconnect) {
+  proc::ctx_t app {};
+  crypto::named_cert_t device {};
+  app.allow_client_commands = true;
+  device.allow_client_commands = true;
+  EXPECT_STREQ(proc::on_disconnect(app, device), "keeps_app");
+
+  // Only the pause half of a state command runs when the stream ends.
+  app.state_cmds.emplace_back(std::string {"on-resume"}, std::string {}, false);
+  EXPECT_STREQ(proc::on_disconnect(app, device), "keeps_app");
+  app.state_cmds.emplace_back(std::string {}, std::string {"systemctl suspend"}, false);
+  EXPECT_STREQ(proc::on_disconnect(app, device), "runs_commands");
+  app.state_cmds.clear();
+
+  device.undo_cmds.emplace_back();
+  EXPECT_STREQ(proc::on_disconnect(app, device), "runs_commands");
+  app.allow_client_commands = false;
+  EXPECT_STREQ(proc::on_disconnect(app, device), "keeps_app");
+
+  app.terminate_on_pause = true;
+  EXPECT_STREQ(proc::on_disconnect(app, device), "ends_app");
+}
+
+TEST(ProcessSessionRoute, TheDevicesDisplayModeOverrideWinsOverAPreparedMode) {
+  const nvhttp::hestia_session_prepare_t prepare {
+    .virtual_display = true,
+    .width = 2560,
+    .height = 1440,
+    .fps = 144,
+    .hdr = true,
+    .scale_factor = 125,
+    .launch_mode = "gamescope",
+  };
+  rtsp_stream::launch_session_t session {};
+  crypto::named_cert_t device {};
+  nvhttp::apply_hestia_session_prepare(session, prepare, device);
+  EXPECT_EQ(session.width, 2560);
+  EXPECT_EQ(session.height, 1440);
+  EXPECT_EQ(session.fps, 144000);
+
+  device.display_mode = "1920x1080x60";
+  session.width = 1920;
+  session.height = 1080;
+  session.fps = 60000;
+  nvhttp::apply_hestia_session_prepare(session, prepare, device);
+  EXPECT_EQ(session.width, 1920);
+  EXPECT_EQ(session.height, 1080);
+  EXPECT_EQ(session.fps, 60000);
+  EXPECT_TRUE(session.enable_hdr);
+  EXPECT_TRUE(session.virtual_display);
+  EXPECT_EQ(session.scale_factor, 125);
+  EXPECT_EQ(session.launch_mode, "gamescope");
+}
+
+TEST(ProcessSessionRoute, ADevicesCommandsRunOnlyWhenItMayRunThem) {
+  crypto::named_cert_t device {};
+  device.do_cmds.emplace_back();
+  device.undo_cmds.emplace_back();
+  const nvhttp::args_t args {{"rikey", "00112233445566778899aabbccddeeff"}, {"rikeyid", "1"}};
+
+  device.allow_client_commands = false;
+  auto session = nvhttp::make_launch_session(false, false, args, &device);
+  EXPECT_TRUE(session->client_do_cmds.empty());
+  EXPECT_TRUE(session->client_undo_cmds.empty());
+
+  device.allow_client_commands = true;
+  session = nvhttp::make_launch_session(false, false, args, &device);
+  EXPECT_EQ(session->client_do_cmds.size(), 1);
+  EXPECT_EQ(session->client_undo_cmds.size(), 1);
 }

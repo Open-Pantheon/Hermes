@@ -16,8 +16,16 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   validation pages.
 - Experimental browser sessions can receive media over WebTransport. A
   separate TLS WebSocket listener can be enabled for browser fallback.
+- The Arch, Ubuntu and Fedora packages contain the experimental WebTransport
+  route for Hestia. It is off by default and has its own switch, port and state
+  in the Network settings. While it plays, Hestia can pause the GameStream copy
+  of the stream, which halves the traffic.
 - RTSP OPTIONS advertises support for opening the next connection early so
   compatible Hestia clients can reduce stream startup time on higher-RTT routes.
+- On Hyprland, clients that connect at the same time can each get an output of
+  their own (`hermes_kms_multi_output`, experimental), without Hermes-KMS. By
+  @aarontanx ([#325](https://github.com/Open-Pantheon/Hermes/pull/325)).
+- The dashboard shows the command that installs an update, with a Copy button.
 - The client's microphone (`stream_mic`) also works when streaming the host's
   desktop, not only in independent client sessions. It is the host's default
   input during the stream, and the input chosen before comes back afterwards.
@@ -37,10 +45,69 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   the details to include.
 
 ### Fixed
+- On Hyprland, a config reload (for example one that disables a
+  physical monitor) no longer resets streaming virtual outputs to
+  1080p. Hermes notices the output was reset and restores the mode the
+  client negotiated.
+- On Omarchy, a virtual output no longer gets a workspace block of its own
+  (31-40, 41-50, ...) the first time a workspace switch settles a monitor
+  onto it. Hermes now registers the new output under the physical monitor's
+  block when it creates and pins the output, so Super+1..5 and the bar show
+  one shared workspace set on the host monitor and every streamed output
+  from the first switch on.
+- Allow `capture = wlr` (`wlr-screencopy`) for Hermes-KMS virtual displays on the host's own desktop (SDR only) instead of forcing driver KMS capture, and keep their connector names resolvable across Wayland capture restarts.
+- Cancelling a start in Hestia no longer makes the next start fail with
+  "Another client is still completing its RTSP handshake" for ten seconds.
+- Isolated sessions receive the Pause and Menu keys, the Brazilian keyboard's
+  `/ ?` key and its keypad's `.`.
 - A client that crashed or lost its network no longer leaves its keys and
   mouse buttons held down on the host for ten seconds. They are released after
   one second of silence. A key released after the input permission is turned
   off is let go too.
+- Streams get the true capture time of every picture, and the last picture before
+  a pause is no longer lost. A 144 Hz display streamed at 120 fps came out at
+  about 96 fps.
+- Rumble, controller lights and HDR changes are sent at once instead of up to
+  150 ms later.
+- Queued mouse moves and scrolls are merged, and large ones no longer jump the
+  wrong way.
+- Input no longer waits for the session broker while an isolated session runs. A
+  broker that hangs no longer ends streams.
+- The picture no longer freezes when HDR is turned on during a Vulkan Video
+  stream of an 8-bit display, after a capture restart, or when the client that a
+  shared display was opened for leaves.
+- Sound comes back after the sound server restarts, and starts by itself when the
+  sound server was not ready at the start of the stream. A sound server that
+  hangs no longer ends Hermes.
+- EVDI: frames are taken without a 1 ms sleep. Reconnecting or removing a display
+  no longer locks up, a new size gets a buffer that fits, and a card that another
+  program uses, such as the driver of a USB dock, is left alone.
+- A resumed stream keeps the display's scale and doubled refresh rate.
+- The shared app's frame limit no longer applies to isolated apps.
+- A detached Plasma desktop no longer takes the host's Qt platform theme, which
+  delayed its start by 25 seconds or stopped it.
+- Hyprland can no longer end Hermes by closing its control socket early.
+- "Restart Hermes" and Apply in the web UI work after a package update. Before,
+  Hermes stopped and stayed off.
+- Hermes exits with an error when it cannot use its configuration folder or does
+  not understand its command line, so systemd tries again.
+- Clients can resume a TLS session on hosts with OpenSSL 3 instead of losing the
+  connection.
+- On Hyprland, a new virtual output no longer lands on top of another client's or
+  resets it to 1080p. With Wayland capture, the pointer stays right when another
+  client's output appears or goes away. By @aarontanx
+  ([#350](https://github.com/Open-Pantheon/Hermes/pull/350)).
+- On Wayland, a stream stays on its monitor when another one is unplugged.
+- With `double_refreshrate`, clients above 120 Hz no longer fail to start on a
+  Hermes-KMS display. The refresh rate is doubled only up to the driver's limit.
+- Hermes warns when Plasma's colour setting makes the stream of an HDR monitor
+  too dark, and names the setting to change.
+- PyroWave (experimental) starts on a detached desktop in 8-bit, and on a
+  Hermes-KMS display when the host encodes with Vulkan Video. Before, those
+  streams ended without a picture.
+- The install script goes on when an optional part cannot be downloaded or built,
+  asks before it replaces Hermes with an older build, offers an update only when
+  there is one, and says when Hermes still needs a restart.
 - A display mode override without a frame rate, such as `1920x1080`, no longer
   crashes Hermes when the stream starts. It keeps the client's frame rate, or
   uses 60 fps. The pairing page refuses an override in the wrong format.
@@ -72,10 +139,20 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   EVDI virtual display whose removal takes the compositor more than a second:
   the EVDI event pump kept using the display's handle after it was closed
   ([#249](https://github.com/Open-Pantheon/Hermes/issues/249)).
+- The Arch package installs `libquadmath` and `mesa`, which Hermes loads at
+  startup. On a new Arch system Hermes could stop with "libquadmath.so.0:
+  cannot open shared object file".
 
 ### Changed
 - PyroWave (experimental) uses a graphics card before a built-in GPU for frames
   captured into system memory. A GPU set by hand still decides alone.
+- Hyprland's headless outputs are called `HERMES-HEADLESS-1`, `-2` and so on, and
+  the names are used again. Rules for `HEADLESS-N` in the Hyprland configuration
+  need the new name.
+- With Hermes-KMS, the reported host latency also includes the time from the
+  compositor's commit until Hermes takes the picture.
+- The automatic minimum frame rate is a fifth of the stream's rate and at least
+  10 fps, instead of half.
 - The install script always uses the latest Hermes-KMS release instead of a fixed
   one, and updates the driver together with its installed helper packages.
 

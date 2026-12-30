@@ -129,7 +129,7 @@ namespace config {
     } dd;
 
     int max_bitrate;  // Maximum bitrate, sets ceiling in kbps for bitrate requested from client
-    double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
+    double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = a fifth of the client's requested framerate, at least 10.
 
     std::string fallback_mode;
     bool isolated_virtual_display_option;
@@ -157,8 +157,8 @@ namespace config {
 
     int fec_percentage;
 
-    // Size FEC parity from the client's own loss reports instead of the fixed
-    // percentage above, never exceeding adaptive_fec_max_percentage.
+    // Raise FEC parity when the client's reported loss needs more than fec_percentage,
+    // never exceeding adaptive_fec_max_percentage.
     bool adaptive_fec;
     int adaptive_fec_max_percentage;
 
@@ -179,7 +179,6 @@ namespace config {
 
     std::string file_state;
 
-    std::string external_ip;
     int webtransport_port {0};
     int browser_webtransport_port {0};
     std::string browser_webtransport_origin {};
@@ -319,6 +318,11 @@ namespace config {
   extern input_t input;
   extern sunshine_t sunshine;
 
+  /**
+   * @brief Read the command line and the configuration file.
+   * @return 0 to go on. Otherwise main() must exit with lifetime::desired_exit_code,
+   *         which is a failure unless only --help was asked for.
+   */
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
 

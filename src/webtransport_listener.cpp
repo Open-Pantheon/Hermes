@@ -11,12 +11,17 @@
 #include <hestia_webtransport.h>
 
 #include "logging.h"
+#include "media_probe.h"
 #include "nvhttp.h"
+#include "stream.h"
 #include "utility.h"
 
 namespace webtransport {
   namespace {
+    using reason_e = listener_state_t::reason_e;
+
     std::atomic<std::uint16_t> active_port {};
+    std::atomic<reason_e> failure {};
     std::mutex listener_mutex;
     hestia_webtransport_handle *active_handle {};
     std::uint64_t listener_generation {};
@@ -27,6 +32,26 @@ namespace webtransport {
         hestia_webtransport_media_ticket ticket {};
         std::copy(bytes.begin(), bytes.end(), ticket.bytes);
         hestia_webtransport_cancel_media(active_handle, &ticket);
+      }
+    }
+
+    // Hermes opens these only when a stream starts. The listener must not take one first.
+    bool is_stream_port(std::uint16_t port) {
+      constexpr std::array offsets {stream::VIDEO_STREAM_PORT, stream::CONTROL_PORT, stream::AUDIO_STREAM_PORT,
+                                    stream::MIC_STREAM_PORT, media_probe::port_offset};
+      return std::ranges::any_of(offsets, [port](int offset) { return port == net::map_port(offset); });
+    }
+
+    reason_e start_failure(std::uint32_t status) {
+      switch (status) {
+        case HESTIA_WEBTRANSPORT_OK:
+          return reason_e::none;
+        case HESTIA_WEBTRANSPORT_BIND_FAILED:
+          return reason_e::port_busy;
+        case HESTIA_WEBTRANSPORT_INVALID_IDENTITY:
+          return reason_e::identity;
+        default:
+          return reason_e::other;
       }
     }
 
@@ -83,23 +108,36 @@ namespace webtransport {
     }
   }
 
-  listener_t::listener_t(const char *bind_ip, std::uint16_t port, std::string_view cert, std::string_view key) {
-    if (port == 0) {
-      return;
+  listener_t::listener_t(std::string_view bind_ip, std::uint16_t port, std::string_view cert, std::string_view key):
+      bind_ip_ {bind_ip}, cert_ {cert}, key_ {key}, requested_port_ {port} {
+    refresh();
+  }
+
+  bool listener_t::refresh() {
+    if (requested_port_ == 0 || (handle_ && active_port.load() != 0)) {
+      return false;
+    }
+    stop();
+    if (is_stream_port(requested_port_)) {
+      status_ = HESTIA_WEBTRANSPORT_INVALID_ARGUMENT;
+      failure = reason_e::port_reserved;
+      return false;
     }
     const hestia_webtransport_options options {
-      bind_ip, port,
-      reinterpret_cast<const std::uint8_t *>(cert.data()), cert.size(),
-      reinterpret_cast<const std::uint8_t *>(key.data()), key.size(),
+      bind_ip_.c_str(), requested_port_,
+      reinterpret_cast<const std::uint8_t *>(cert_.data()), cert_.size(),
+      reinterpret_cast<const std::uint8_t *>(key_.data()), key_.size(),
       authorize,
     };
     status_ = hestia_webtransport_start(&options, &handle_, &port_);
+    failure = start_failure(status_);
     if (status_ == HESTIA_WEBTRANSPORT_OK) {
       const std::lock_guard lock {listener_mutex};
       active_handle = handle_;
       ++listener_generation;
       active_port.store(port_);
     }
+    return status_ == HESTIA_WEBTRANSPORT_OK;
   }
 
   listener_t::~listener_t() {
@@ -126,12 +164,22 @@ namespace webtransport {
     if (!source_) {
       return;
     }
-    cancel_(listener_generation_, ticket_);
+    withdraw();
     hestia_webtransport_release_source(source_);
+  }
+
+  void media_offer_t::withdraw() const noexcept {
+    cancel_(listener_generation_, ticket_);
   }
 
   std::string media_offer_t::ticket() const {
     return util::hex_vec(ticket_, true);
+  }
+
+  bool media_offer_t::playing() const noexcept {
+    hestia_webtransport_media_sender_stats stats {};
+    return active() && hestia_webtransport_get_sender_stats(source_, &stats) == HESTIA_WEBTRANSPORT_OK &&
+           (stats.video.submitted || stats.opus.submitted);
   }
 
   bool media_offer_t::take_keyframe_request() const noexcept {
@@ -182,11 +230,11 @@ namespace webtransport {
     log_track("opus", stats.opus);
   }
 
-  void media_offer_t::submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
+  bool media_offer_t::submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
                              std::span<const std::uint8_t> payload, std::shared_ptr<void> owner) const noexcept {
     auto *context = new (std::nothrow) std::shared_ptr<void>(std::move(owner));
     if (!context) {
-      return;
+      return false;
     }
     const hestia_webtransport_media_buffer buffer {payload.data(), payload.size(), context, release_payload};
     const auto kind = track == track_e::video ? HESTIA_WEBTRANSPORT_VIDEO : HESTIA_WEBTRANSPORT_OPUS;
@@ -197,6 +245,7 @@ namespace webtransport {
         active_.store(false, std::memory_order_relaxed);
       }
     }
+    return status == HESTIA_WEBTRANSPORT_OK;
   }
 
   std::shared_ptr<media_offer_t> prepare_media(const crypto::p_named_cert_t &verified, const boost::asio::ip::address &peer) {
@@ -218,7 +267,17 @@ namespace webtransport {
     static_assert(HESTIA_WEBTRANSPORT_MEDIA_TICKET_BYTES == std::tuple_size_v<decltype(offer->ticket_)>);
     {
       const std::lock_guard lock {listener_mutex};
-      if (!active_handle || hestia_webtransport_prepare_media(active_handle, der.data(), der.size(), &ticket, &offer->source_) != HESTIA_WEBTRANSPORT_OK) {
+      if (!active_handle) {
+        return {};
+      }
+      const auto status = hestia_webtransport_prepare_media(active_handle, der.data(), der.size(), &ticket, &offer->source_);
+      if (status == HESTIA_WEBTRANSPORT_MEDIA_SOURCE_CLOSED) {
+        // The listener stopped by itself. Withdraw its port until refresh() restarts it.
+        const auto port = active_port.exchange(0);
+        failure = reason_e::stopped;
+        BOOST_LOG(warning) << "Hestia WebTransport on UDP " << port << " stopped unexpectedly";
+      }
+      if (status != HESTIA_WEBTRANSPORT_OK) {
         return {};
       }
       offer->port_ = active_port.load();
@@ -227,6 +286,10 @@ namespace webtransport {
     }
     std::copy_n(ticket.bytes, offer->ticket_.size(), offer->ticket_.begin());
     return offer;
+  }
+
+  listener_state_t listener_state() {
+    return {active_port.load(), failure.load()};
   }
 
   std::uint16_t advertised_port(const crypto::p_named_cert_t &verified, const boost::asio::ip::address &peer) {

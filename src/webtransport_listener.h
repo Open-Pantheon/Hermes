@@ -21,18 +21,25 @@ namespace webtransport {
 
   class listener_t {
   public:
-    listener_t(const char *bind_ip, std::uint16_t port, std::string_view cert, std::string_view key);
+    listener_t(std::string_view bind_ip, std::uint16_t port, std::string_view cert, std::string_view key);
     ~listener_t();
 
     listener_t(const listener_t &) = delete;
     listener_t &operator=(const listener_t &) = delete;
 
+    /// Start the listener again if it could not start or has stopped by itself.
+    /// Returns whether it started. Call on the same thread as start and stop.
+    bool refresh();
     void stop() noexcept;
 
     std::uint16_t port() const noexcept { return port_; }
     std::uint32_t status() const noexcept { return status_; }
 
   private:
+    std::string bind_ip_;
+    std::string cert_;
+    std::string key_;
+    std::uint16_t requested_port_ {};
     hestia_webtransport_handle *handle_ {};
     std::uint16_t port_ {};
     std::uint32_t status_ {};
@@ -45,10 +52,15 @@ namespace webtransport {
     media_offer_t &operator=(const media_offer_t &) = delete;
 
     std::string ticket() const;
+    const std::array<std::uint8_t, 16> &ticket_bytes() const noexcept { return ticket_; }
+    /// Make the ticket useless if no client took it yet.
+    void withdraw() const noexcept;
     const std::string &browser_certificate_sha256() const noexcept { return browser_certificate_sha256_; }
     const std::string &browser_websocket_url() const noexcept { return browser_websocket_url_; }
     std::uint16_t port() const noexcept { return port_; }
     bool active() const noexcept { return active_.load(std::memory_order_relaxed); }
+    /// Whether a client took this offer and still gets media from it.
+    bool playing() const noexcept;
     bool take_keyframe_request() const noexcept;
     void log_sender_stats(std::uint32_t launch_id) const;
 
@@ -59,7 +71,8 @@ namespace webtransport {
     void close_gamepad() noexcept;
 
     enum class track_e { video, opus };
-    void submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
+    /// @return Whether the sender took the payload.
+    bool submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
                 std::span<const std::uint8_t> payload, std::shared_ptr<void> owner) const noexcept;
 
   private:
@@ -81,6 +94,15 @@ namespace webtransport {
 
   /// Prepare an offer after the caller has authorized this launch.
   std::shared_ptr<media_offer_t> prepare_media(const crypto::p_named_cert_t &verified, const boost::asio::ip::address &peer);
+
+  /// The bound port, or 0 with the reason why the listener does not run.
+  struct listener_state_t {
+    enum class reason_e { none, port_busy, port_reserved, identity, stopped, other };
+
+    std::uint16_t port {};
+    reason_e reason {};
+  };
+  listener_state_t listener_state();
 
   /// Return the bound port only for a currently paired client allowed on this route.
   std::uint16_t advertised_port(const crypto::p_named_cert_t &verified, const boost::asio::ip::address &peer);

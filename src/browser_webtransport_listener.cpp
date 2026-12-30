@@ -34,6 +34,7 @@ namespace webtransport {
     std::optional<browser_endpoint_t> active_browser_endpoint;
     hestia_webtransport_browser_handle *active_browser_handle {};
     std::uint64_t browser_listener_generation {};
+    std::vector<std::weak_ptr<const media_offer_t>> browser_offers;
 
     void cancel_browser_offer(std::uint64_t generation, const std::array<std::uint8_t, 16> &bytes) noexcept {
       const std::lock_guard lock {browser_endpoint_mutex};
@@ -42,6 +43,19 @@ namespace webtransport {
         std::copy(bytes.begin(), bytes.end(), ticket.bytes);
         hestia_webtransport_browser_cancel_media(active_browser_handle, &ticket);
       }
+    }
+
+    bool browser_media_active() {
+      std::vector<std::weak_ptr<const media_offer_t>> offers;
+      {
+        const std::lock_guard lock {browser_endpoint_mutex};
+        offers = browser_offers;
+      }
+      // Releasing the last reference to an offer takes the mutex again.
+      return std::any_of(offers.begin(), offers.end(), [](const auto &entry) {
+        const auto offer = entry.lock();
+        return offer && offer->active();
+      });
     }
 
     std::optional<browser_key_t> parse_key(std::string_view text) {
@@ -183,6 +197,11 @@ namespace webtransport {
     if (!owns_policy_ || now < renew_at_) {
       return;
     }
+    // Renewal ends the streams on this listener. While one is running, wait
+    // until the certificate is close to expiring.
+    if (handle_ && now < expires_at_ - 1h && browser_media_active()) {
+      return;
+    }
     if (handle_ && now >= expires_at_) {
       stop();
     }
@@ -269,6 +288,10 @@ namespace webtransport {
       offer->port_ = active_browser_endpoint->port;
       offer->listener_generation_ = browser_listener_generation;
       offer->cancel_ = cancel_browser_offer;
+      std::erase_if(browser_offers, [](const auto &entry) {
+        return entry.expired();
+      });
+      browser_offers.push_back(offer);
     }
     std::copy_n(ticket.bytes, offer->ticket_.size(), offer->ticket_.begin());
     return offer;

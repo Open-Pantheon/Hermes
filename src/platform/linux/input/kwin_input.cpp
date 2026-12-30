@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace platf {
   namespace {
@@ -26,6 +27,7 @@ namespace platf {
       {KEY_LEFTSHIFT, 0x10},
       {KEY_LEFTCTRL, 0x11},
       {KEY_LEFTALT, 0x12},
+      {KEY_PAUSE, 0x13},
       {KEY_CAPSLOCK, 0x14},
       {KEY_ESC, 0x1B},
       {KEY_SPACE, 0x20},
@@ -78,6 +80,7 @@ namespace platf {
       {KEY_Z, 0x5A},
       {KEY_LEFTMETA, 0x5B},
       {KEY_RIGHTMETA, 0x5C},
+      {KEY_COMPOSE, 0x5D},
       {KEY_KP0, 0x60},
       {KEY_KP1, 0x61},
       {KEY_KP2, 0x62},
@@ -90,6 +93,7 @@ namespace platf {
       {KEY_KP9, 0x69},
       {KEY_KPASTERISK, 0x6A},
       {KEY_KPPLUS, 0x6B},
+      {KEY_KPCOMMA, 0x6C},
       {KEY_KPMINUS, 0x6D},
       {KEY_KPDOT, 0x6E},
       {KEY_KPSLASH, 0x6F},
@@ -120,6 +124,8 @@ namespace platf {
       {KEY_DOT, 0xBE},
       {KEY_SLASH, 0xBF},
       {KEY_GRAVE, 0xC0},
+      {KEY_RO, 0xC1},
+      {KEY_KPCOMMA, 0xC2},
       {KEY_LEFTBRACE, 0xDB},
       {KEY_BACKSLASH, 0xDC},
       {KEY_RIGHTBRACE, 0xDD},
@@ -181,18 +187,27 @@ namespace platf {
 }  // namespace platf
 
 namespace platf::kwin_input {
+  namespace {
+    /// Say once per stream that input is not arriving.
+    void check(input_raw_t *raw, bool sent) {
+      if (!sent && !std::exchange(raw->kwin_input_lost, true)) {
+        BOOST_LOG(warning) << "Private KWin input was dropped: " << raw->kwin->error();
+      }
+    }
+  }  // namespace
+
   bool active(const input_raw_t *raw) {
     return raw && raw->kwin;
   }
 
   void move(input_raw_t *raw, int delta_x, int delta_y) {
-    const auto &o = raw->kwin->output();
-    raw->kwin->pointer_motion(double(delta_x) / o.scale, double(delta_y) / o.scale);
+    const auto o = raw->kwin->output();
+    check(raw, raw->kwin->pointer_motion(delta_x * o.logical_per_pixel_x(), delta_y * o.logical_per_pixel_y()));
   }
 
   void move_abs(input_raw_t *raw, float x, float y) {
-    const auto &o = raw->kwin->output();
-    raw->kwin->pointer_absolute(o.x + double(x) / o.scale, o.y + double(y) / o.scale);
+    const auto o = raw->kwin->output();
+    check(raw, raw->kwin->pointer_absolute(o.x + x * o.logical_per_pixel_x(), o.y + y * o.logical_per_pixel_y()));
   }
 
   void button(input_raw_t *raw, int button, bool release) {
@@ -216,12 +231,12 @@ namespace platf::kwin_input {
       default:
         return;
     }
-    raw->kwin->button(code, !release);
+    check(raw, raw->kwin->button(code, !release));
   }
 
   void scroll(input_raw_t *raw, int high_resolution_distance, bool horizontal) {
     // Moonlight scrolls up with a positive distance, Wayland axes grow downwards.
-    raw->kwin->axis(horizontal, (horizontal ? 1.0 : -1.0) * double(high_resolution_distance) / 8.0);
+    check(raw, raw->kwin->axis(horizontal, (horizontal ? 1.0 : -1.0) * double(high_resolution_distance) / 8.0));
   }
 
   void key(input_raw_t *raw, std::uint16_t key_code, bool release) {
@@ -229,7 +244,7 @@ namespace platf::kwin_input {
       return entry.second == key_code;
     });
     if (key != key_mappings.end()) {
-      raw->kwin->key(key->first, !release);
+      check(raw, raw->kwin->key(key->first, !release));
     }
   }
 
@@ -253,35 +268,45 @@ namespace platf::kwin_input {
 
   void touch(client_input_raw_t *raw, const touch_input_t &touch) {
     auto &kwin = *raw->global->kwin;
-    const auto &o = kwin.output();
+    const auto o = kwin.output();
     // touch.x/y are normalized to the streamed output, which is the private
     // desktop's only one.
-    const double x = o.x + touch.x * o.width / o.scale;
-    const double y = o.y + touch.y * o.height / o.scale;
+    const double x = o.x + touch.x * o.width * o.logical_per_pixel_x();
+    const double y = o.y + touch.y * o.height * o.logical_per_pixel_y();
     switch (touch.eventType) {
       case LI_TOUCH_EVENT_DOWN:
       case LI_TOUCH_EVENT_MOVE:
         if (raw->kwin_touches.insert(touch.pointerId).second) {
-          kwin.touch_down(touch.pointerId, x, y);
+          check(raw->global, kwin.touch_down(touch.pointerId, x, y));
         } else {
-          kwin.touch_motion(touch.pointerId, x, y);
+          check(raw->global, kwin.touch_motion(touch.pointerId, x, y));
         }
         break;
       case LI_TOUCH_EVENT_UP:
       case LI_TOUCH_EVENT_CANCEL:
         if (raw->kwin_touches.erase(touch.pointerId)) {
-          kwin.touch_up(touch.pointerId);
+          check(raw->global, kwin.touch_up(touch.pointerId));
         }
         break;
       case LI_TOUCH_EVENT_CANCEL_ALL:
         for (const auto id : raw->kwin_touches) {
-          kwin.touch_up(id);
+          check(raw->global, kwin.touch_up(id));
         }
         raw->kwin_touches.clear();
         break;
       default:
         // Hover has no equivalent in the fake-input protocol.
         break;
+    }
+  }
+
+  void pen(client_input_raw_t *raw, const pen_input_t &pen) {
+    if (const auto as_touch = pen_as_touch(pen)) {
+      return touch(raw, *as_touch);
+    }
+    if (pen.eventType == LI_TOUCH_EVENT_HOVER) {
+      const auto o = raw->global->kwin->output();
+      move_abs(raw->global, pen.x * o.width, pen.y * o.height);
     }
   }
 }  // namespace platf::kwin_input

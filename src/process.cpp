@@ -16,12 +16,15 @@
 #include <cctype>
 #include <cstdlib>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -54,7 +57,11 @@
 #include <boost/crc.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/program_options/parsers.hpp>
+#include <boost/process/v1/env.hpp>
+#include <boost/process/v1/handles.hpp>
+#include <boost/process/v1/io.hpp>
 #include <boost/process/v1/search_path.hpp>
+#include <boost/process/v1/start_dir.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <openssl/evp.h>
@@ -103,11 +110,34 @@ namespace proc {
 
   VDISPLAY::DRIVER_STATUS vDisplayDriverStatus = VDISPLAY::DRIVER_STATUS::UNKNOWN;
 
+  /// Guards the shared app: its phase, _app, _app_id, _app_name, _env and the app
+  /// list. Held only to look or to change them, never while waiting for a game, a
+  /// command or a display. Taken last where another lock is held too.
+  static std::mutex shared_app_mutex;
+  /// Cleans up after an app that ended by itself while clients stream. Guarded by shared_app_mutex.
+  static std::future<void> app_cleanup;
+  /// Signalled whenever the shared app's phase changes.
+  static std::condition_variable shared_app_changed;
+  /// How long a launch waits for another thread to finish with the shared app.
+  #ifdef HERMES_TESTS
+  std::chrono::milliseconds shared_app_wait = 10s;
+  std::chrono::milliseconds tell_streams_wait = 300ms;
+  #else
+  static constexpr auto shared_app_wait = 10s;
+  static constexpr auto tell_streams_wait = 300ms;  ///< The control thread looks every 150 ms.
+  #endif
+
   static void finish_undo_command(
     boost::process::v1::child &child,
     boost::process::v1::group &group,
     std::chrono::seconds exit_timeout
   );
+
+  /// Tell an app's commands what is happening, under the current name and the old one.
+  static void set_app_status(boost::process::v1::environment &env, const char *status) {
+    env["APOLLO_APP_STATUS"] = status;
+    env["HERMES_APP_STATUS"] = status;
+  }
 
   virtual_display_decision_t decide_virtual_display(
     const ctx_t &app,
@@ -162,6 +192,17 @@ namespace proc {
     }
   }
 
+  boost::process::v1::environment isolated_app_environment(
+    boost::process::v1::environment env,
+    const environment_changes_t &shared_frame_limit,
+    const environment_changes_t &shared_hdr
+  ) {
+    restore_variables(env, shared_frame_limit);
+    restore_variables(env, shared_hdr);
+    env.erase("HERMES_INPUT_STATE_FILE");
+    return env;
+  }
+
   void apply_hdr_setting(const ctx_t &app, rtsp_stream::launch_session_t &launch_session) {
     if (app.hdr != "off") {
       return;
@@ -171,6 +212,26 @@ namespace proc {
     }
     launch_session.enable_hdr = false;
     launch_session.force_sdr = true;
+  }
+
+  void follow_detached_hdr(bool desktop_hdr, rtsp_stream::launch_session_t &launch_session) {
+    if (desktop_hdr || !launch_session.enable_hdr) {
+      return;
+    }
+    BOOST_LOG(info) << "[Settings] HDR off: the Detached desktop was started in SDR.";
+    launch_session.enable_hdr = false;
+    launch_session.force_sdr = true;
+  }
+
+  const char *on_disconnect(const ctx_t &app, const crypto::named_cert_t &client) {
+    if (app.terminate_on_pause) {
+      return "ends_app";
+    }
+    const bool commands = (app.allow_client_commands && client.allow_client_commands && !client.undo_cmds.empty()) ||
+                          std::ranges::any_of(app.state_cmds, [](const cmd_t &cmd) {
+                            return !cmd.undo_cmd.empty();
+                          });
+    return commands ? "runs_commands" : "keeps_app";
   }
 
   scale_factor_decision_t decide_scale_factor(
@@ -202,6 +263,55 @@ namespace proc {
         break;
     }
     return "the host default";
+  }
+
+  int display_refresh_rate(int fps, bool doubled, uint32_t max_hz) {
+    const int rate = doubled ? fps * 2 : fps;
+    return max_hz ? std::min(rate, static_cast<int>(max_hz) * 1000) : rate;
+  }
+
+  virtual_display_mode_t virtual_display_mode(const ctx_t &app, const rtsp_stream::launch_session_t &launch_session) {
+    virtual_display_mode_t mode {
+      .width = static_cast<uint32_t>(launch_session.width ? launch_session.width : 1920),
+      .height = static_cast<uint32_t>(launch_session.height ? launch_session.height : 1080),
+      .fps = launch_session.fps ? launch_session.fps : 60000,
+    };
+
+    const int scale_factor = decide_scale_factor(app, launch_session, config::video.default_scale_factor).percent;
+    if (scale_factor != 100) {
+      // Chop the last bit to ensure the scaled resolution is even numbered
+      // Most odd resolutions won't work well
+      mode.width = static_cast<uint32_t>(mode.width * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
+      mode.height = static_cast<uint32_t>(mode.height * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
+    }
+
+    if (mode.fps < 1000) {
+      mode.fps *= 1000;
+    }
+    mode.fps = display_refresh_rate(mode.fps, config::video.double_refreshrate, VDISPLAY::maxRefreshHz());
+    return mode;
+  }
+
+  /// The client's rate (in mHz) for a compositor that runs on a Hermes-KMS card.
+  static int hermes_kms_rate(const rtsp_stream::launch_session_t &launch_session) {
+    return display_refresh_rate(launch_session.fps ? launch_session.fps : 60000, false, VDISPLAY::maxRefreshHz());
+  }
+
+  static void log_limited_rate(const rtsp_stream::launch_session_t &launch_session, int display_fps) {
+    const auto asked = VDISPLAY::refreshRateHz(launch_session.fps);
+    const auto given = VDISPLAY::refreshRateHz(display_fps);
+    if (given < asked) {
+      BOOST_LOG(info) << "[VDISPLAY] The client asked for " << asked << " Hz; its display gets " << given
+                      << " Hz, the most Hermes-KMS accepts (max_refresh_hz).";
+    }
+  }
+
+  virtual_display_mode_t proc_t::resumed_display_mode(const rtsp_stream::launch_session_t &launch_session) const {
+    const auto app = [this]() {
+      std::lock_guard lock {shared_app_mutex};
+      return _app;
+    }();
+    return virtual_display_mode(app, launch_session);
   }
 
   session_route_e resolve_session_route(
@@ -300,6 +410,9 @@ namespace proc {
 
     std::mutex isolated_runtimes_mutex;
     std::unordered_map<uint32_t, std::shared_ptr<isolated_runtime_t>> isolated_runtimes;
+    // Until when any_running() takes every isolated runtime for running without
+    // asking again. Guarded by isolated_runtimes_mutex.
+    std::optional<std::chrono::steady_clock::time_point> isolated_running_until;
     std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>>
       isolated_launching_clients;
 
@@ -1176,6 +1289,7 @@ namespace proc {
         argv.push_back(const_cast<char *>(argument.c_str()));
       }
       argv.push_back(nullptr);
+      std::shared_lock reap_lock {platf::bounded_command::reap_mutex()};
       const pid_t pid = ::fork();
       if (pid < 0) {
         return -1;
@@ -1585,7 +1699,12 @@ exec "$@"
       const std::string &name,
       const std::vector<std::string> &assignments = {}
     ) {
-      auto arguments = boost::program_options::split_unix(command);
+      std::vector<std::string> arguments;
+      try {
+        arguments = boost::program_options::split_unix(command);
+      } catch (const std::exception &e) {
+        BOOST_LOG(error) << "[IsolatedSession] Unable to parse command ["sv << command << "]: "sv << e.what();
+      }
       if (arguments.empty()) {
         return false;
       }
@@ -1675,7 +1794,13 @@ exec "$@"
       return false;
     }
 
-    bool isolated_runtime_running(const std::shared_ptr<isolated_runtime_t> &runtime) {
+    /**
+     * @param runtime The session to check.
+     * @param broker_budget How long the session broker may take to answer, or
+     *                      null for its usual limit. The time it took is
+     *                      subtracted, so several sessions can share one budget.
+     */
+    bool isolated_runtime_running(const std::shared_ptr<isolated_runtime_t> &runtime, std::chrono::milliseconds *broker_budget = nullptr) {
       if (!runtime || runtime->stopping.load()) {
         return false;
       }
@@ -1688,8 +1813,15 @@ exec "$@"
       if (!runtime->unit.empty()) {
         // A broker restart or slow account operation is not evidence that
         // this session exited. Tear down only after a confirmed inactive reply.
-        const bool active = platf::session_broker::query_active(runtime->client_uuid).value_or(true);
-        return active && !runtime->stopping.load();
+        std::optional<bool> active;
+        if (!broker_budget) {
+          active = platf::session_broker::query_active(runtime->client_uuid);
+        } else if (*broker_budget > 0ms) {
+          const auto asked = std::chrono::steady_clock::now();
+          active = platf::session_broker::query_active(runtime->client_uuid, *broker_budget);
+          *broker_budget -= std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked);
+        }
+        return active.value_or(true) && !runtime->stopping.load();
       }
       std::lock_guard<std::mutex> lock(runtime->process_mutex);
       return !runtime->stopping.load() && runtime->process.valid() && runtime->process.running();
@@ -1721,8 +1853,7 @@ exec "$@"
         runtime->process_group = boost::process::v1::group {};
       }
       auto stopping_env = runtime->env;
-      stopping_env["APOLLO_APP_STATUS"] = "TERMINATING";
-      stopping_env["HERMES_APP_STATUS"] = "TERMINATING";
+      set_app_status(stopping_env, "TERMINATING");
 
       for (size_t index = runtime->prep_completed; index > 0; --index) {
         const auto &cmd = runtime->app.prep_cmds[index - 1];
@@ -1799,6 +1930,36 @@ exec "$@"
   }  // namespace
 
   #ifdef HERMES_TESTS
+  // Start a shared app without a display, an encoder or a client. With
+  // previous_started, a launch that is under way ends first, and no waiting
+  // thread gets to look before this app runs.
+  void seed_shared_app_for_test(const ctx_t &app, const std::string &command, std::optional<bool> previous_started) {
+    std::error_code ec;
+    boost::filesystem::path working_dir;
+    std::unique_lock lock {shared_app_mutex};
+    if (previous_started) {
+      proc.finish_launch(*previous_started);
+    }
+    if (!proc._launch_pending) {
+      proc.begin_launch();
+    }
+    proc._app = app;
+    proc._app_id = util::from_view(app.id);
+    proc._app_name = app.name;
+    proc._app_prep_begin = std::begin(proc._app.prep_cmds);
+    proc._app_prep_it = std::end(proc._app.prep_cmds);
+    proc._process = platf::run_command(false, true, command, working_dir, proc._env, nullptr, ec, &proc._process_group);
+    proc.finish_launch(true);
+    lock.unlock();
+    shared_app_changed.notify_all();
+  }
+
+  void begin_launch_for_test() {
+    std::lock_guard lock {shared_app_mutex};
+    proc.begin_launch();
+    proc._phase = proc_t::app_phase_e::launching;
+  }
+
   // Exercise the production registry/RPC lock ordering without a compositor,
   // display card or account manager. The test owns this synthetic entry.
   void seed_isolated_runtime_for_test(uint32_t id, const std::string &client_uuid) {
@@ -1838,7 +1999,12 @@ exec "$@"
   public:
     ~deinit_t() {
       proc.terminate_all_isolated();
+      // Another thread may still be ending the app; its cleanup must not be cut off.
+      proc.wait_until_settled(shared_app_wait);
       proc.terminate();
+      if (app_cleanup.valid()) {
+        app_cleanup.wait();
+      }
       // Join the watchdog thread before global destructors run, otherwise a
       // still-joinable std::thread aborts the process on exit.
       VDISPLAY::closeVDisplayDevice();
@@ -1931,7 +2097,14 @@ exec "$@"
 
   boost::filesystem::path find_working_directory(const std::string &cmd, const boost::process::v1::environment &env) {
     // Parse the raw command string into parts to get the actual command portion
-    auto parts = boost::program_options::split_unix(cmd);
+    std::vector<std::string> parts;
+    try {
+      parts = boost::program_options::split_unix(cmd);
+    } catch (const std::exception &e) {
+      // It takes few backslash escapes. The command itself may still be fine.
+      BOOST_LOG(warning) << "No working directory from command ["sv << cmd << "]: "sv << e.what();
+      return boost::filesystem::path();
+    }
     if (parts.empty()) {
       BOOST_LOG(error) << "Unable to parse command: "sv << cmd;
       return boost::filesystem::path();
@@ -1960,7 +2133,52 @@ exec "$@"
     return cmd_path.parent_path();
   }
 
+  /// Start a child with @p start and wait for it. @p name is for the log.
+  template<class Start>
+  static int start_and_wait(const std::string &name, std::error_code &ec, Start &&start) {
+    // Keep the reaper out until it knows that this child is waited for.
+    std::shared_lock reap_lock {platf::bounded_command::reap_mutex()};
+    boost::process::v1::child child = start();
+    if (ec) {
+      return -1;
+    }
+    const platf::bounded_command::waited_child_t waited {static_cast<pid_t>(child.id())};
+    reap_lock.unlock();
+
+    std::error_code wait_ec;
+    child.wait(wait_ec);
+    if (wait_ec) {
+      BOOST_LOG(warning) << "Unable to read the status of ["sv << name << "]: "sv << wait_ec.message();
+      return -1;
+    }
+    return child.exit_code();
+  }
+
+  int run_and_wait(bool elevated, const std::string &cmd, boost::filesystem::path &working_dir, const boost::process::v1::environment &env, FILE *file, std::error_code &ec) {
+    return start_and_wait(cmd, ec, [&]() {
+      return platf::run_command(elevated, true, cmd, working_dir, env, file, ec, nullptr);
+    });
+  }
+
+  int run_and_wait(const std::string &program, const std::vector<std::string> &arguments, boost::filesystem::path &working_dir, const boost::process::v1::environment &env, std::error_code &ec) {
+    namespace bp = boost::process::v1;
+    const auto executable = bp::search_path(program);
+    if (executable.empty()) {
+      ec = std::make_error_code(std::errc::no_such_file_or_directory);
+      return -1;
+    }
+    return start_and_wait(program, ec, [&]() {
+      return bp::child(executable, arguments, env, bp::start_dir(working_dir), bp::std_in < bp::null, bp::std_out > bp::null, bp::std_err > bp::null, bp::limit_handles, ec);
+    });
+  }
+
   void proc_t::launch_input_only() {
+    std::unique_lock lock {shared_app_mutex};
+    if (_phase != app_phase_e::settled) {
+      BOOST_LOG(warning) << "Another app is still starting or closing; not starting the input only session."sv;
+      return;
+    }
+    ++_launch;
     _app_id = input_only_app_id;
     _app_name = "Remote Input";
     _app.uuid = REMOTE_INPUT_UUID;
@@ -1969,8 +2187,20 @@ exec "$@"
     placebo = true;
 
 #if defined HERMES_TRAY && HERMES_TRAY >= 1
-    system_tray::update_tray_playing(_app_name);
+    lock.unlock();
+    system_tray::update_tray_playing("Remote Input");
 #endif
+  }
+
+  bool encoder_works_on_display(const std::string &display_name, bool prefer_vulkan) {
+    std::lock_guard<std::mutex> probe_lock(encoder_probe_mutex);
+    const auto previous_output = config::video.output_name;
+    config::video.output_name = display_name;
+    auto restore_output = util::fail_guard([&]() {
+      config::video.output_name = previous_output;
+    });
+    return rtsp_stream::session_count() > 0 || !video::probe_encoders(prefer_vulkan) ||
+           config::video.ignore_encoder_probe_failure;
   }
 
   int proc_t::prepare_session_virtual_display(
@@ -1980,32 +2210,34 @@ exec "$@"
     std::optional<uid_t> session_owner_uid,
     bool isolated_session
   ) {
-    if (config::video.virtual_display_backend != "hermes_kms" ||
+    // Isolated sessions still name the Hermes-KMS backend explicitly: their
+    // session output is a DRM device. Shared multi-output also accepts the
+    // Hyprland headless backend, which the compositor selects whatever name
+    // is configured - it mints an output per client with no card involved.
+    const bool backend_selected = isolated_session ?
+      config::video.virtual_display_backend == "hermes_kms" :
+      VDISPLAY::sharedMultiOutputBackendSelected();
+    if (!backend_selected ||
         (isolated_session ?
            !config::video.hermes_kms_isolated_sessions :
            !config::video.hermes_kms_multi_output)) {
       return 0;
     }
 
-    const auto &app = session_app ? *session_app : _app;
+    std::unique_lock app_lock {shared_app_mutex};
+    const auto app = session_app ? *session_app : _app;
+    app_lock.unlock();
+    const auto display_mode = virtual_display_mode(app, *launch_session);
     if (apply_scale) {
-      uint32_t render_width = launch_session->width ? launch_session->width : 1920;
-      uint32_t render_height = launch_session->height ? launch_session->height : 1080;
-      const int scale_factor =
-        decide_scale_factor(app, *launch_session, config::video.default_scale_factor).percent;
-      if (scale_factor != 100) {
-        render_width = static_cast<uint32_t>(render_width * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
-        render_height = static_cast<uint32_t>(render_height * (static_cast<float>(scale_factor) / 100.0f)) & ~1U;
-      }
-      launch_session->width = render_width;
-      launch_session->height = render_height;
+      launch_session->width = display_mode.width;
+      launch_session->height = display_mode.height;
     }
 
     if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
       initVDisplayDriver();
     }
     if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
-      BOOST_LOG(error) << "[VDISPLAY/Hermes-KMS] Cannot allocate a session output because the driver is unavailable.";
+      BOOST_LOG(error) << "[VDISPLAY] Cannot allocate a session output because no virtual display is available.";
       return 503;
     }
 
@@ -2041,13 +2273,8 @@ exec "$@"
     }
 
     launch_session->display_guid = device_uuid;
-    int target_fps = launch_session->fps ? launch_session->fps : 60000;
-    if (target_fps < 1000) {
-      target_fps *= 1000;
-    }
-    if (config::video.double_refreshrate) {
-      target_fps *= 2;
-    }
+    const int target_fps = display_mode.fps;
+    log_limited_rate(*launch_session, target_fps);
 
     const auto display_name = VDISPLAY::createVirtualDisplay(
       device_uuid_str.c_str(),
@@ -2080,7 +2307,7 @@ exec "$@"
     }
     if (!isolated_session &&
         !VDISPLAY::activateVirtualDisplayOutput(display_name)) {
-      BOOST_LOG(error) << "[VDISPLAY/Hermes-KMS] The compositor did not activate session output "
+      BOOST_LOG(error) << "[VDISPLAY] The compositor did not activate session output "
                        << display_name << "; removing it instead of capturing another monitor.";
       VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
       return 503;
@@ -2107,10 +2334,10 @@ exec "$@"
       launch_session->display_name.clear();
       return 503;
     }
-    BOOST_LOG(info) << "[VDISPLAY/Hermes-KMS] Experimental session-scoped output "
+    BOOST_LOG(info) << "[VDISPLAY] Experimental session-scoped output "
                     << display_name << " assigned to client " << launch_session->device_name;
     if (config::video.isolated_virtual_display_option) {
-      BOOST_LOG(warning) << "[VDISPLAY/Hermes-KMS] Host exclusive-display mode does not apply to "
+      BOOST_LOG(warning) << "[VDISPLAY] Host exclusive-display mode does not apply to "
                             "experimental session-scoped outputs; physical and other client "
                             "sessions remain active.";
     }
@@ -2432,7 +2659,10 @@ exec "$@"
       // Plasma has imported them; none of them may leak into this one. Nor
       // may what Hermes sets on itself: AMD_DEBUG for its own encoder, and
       // the tray's QT_QPA_PLATFORM=minimal when it found no display.
-      for (const auto *name : {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XDG_SESSION_ID", "XDG_SEAT", "XDG_VTNR", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "KDE_FULL_SESSION", "KDE_SESSION_UID", "KDE_SESSION_VERSION", "KDE_APPLICATIONS_AS_SCOPE", "AMD_DEBUG", "QT_QPA_PLATFORM", "HERMES_DETACHED_STAGE", "HERMES_DETACHED_DRM_COLOR"}) {
+      // QT_QPA_PLATFORMTHEME=xdgdesktopportal makes KWin wait for the portal
+      // while the portal's backend waits for KWin, until D-Bus gives up after
+      // 25 seconds. With gtk3 KWin does not start. Plasma picks its own theme.
+      for (const auto *name : {"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XDG_SESSION_ID", "XDG_SEAT", "XDG_VTNR", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "KDE_FULL_SESSION", "KDE_SESSION_UID", "KDE_SESSION_VERSION", "KDE_APPLICATIONS_AS_SCOPE", "AMD_DEBUG", "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "HERMES_DETACHED_STAGE", "HERMES_DETACHED_DRM_COLOR"}) {
         session_command.push_back("--unset="s + name);
       }
       // Programs in this desktop belong to no login session, so polkit refuses
@@ -2495,7 +2725,7 @@ exec "$@"
           std::to_string(width),
           std::to_string(height),
           self.string(),
-          std::to_string(launch_session->fps ? launch_session->fps : 60000),
+          std::to_string(drm ? hermes_kms_rate(*launch_session) : launch_session->fps ? launch_session->fps : 60000),
         });
         if (drm) {
           command.insert(command.end(), {
@@ -2800,9 +3030,10 @@ exec "$@"
        seat_instance /
        "seatd.sock")
         .string();
-    runtime->env = _env;
-    // The shared app's HDR variables are not this session's.
-    restore_variables(runtime->env, _hdr_restore);
+    {
+      std::lock_guard lock {shared_app_mutex};
+      runtime->env = isolated_app_environment(_env, _frame_limit_restore, _hdr_restore);
+    }
     populate_session_environment(runtime->env, app, *launch_session, *runtime);
     std::error_code socket_ec;
     if (!std::filesystem::is_socket(runtime->seatd_socket, socket_ec) ||
@@ -2834,24 +3065,13 @@ exec "$@"
                            boost::filesystem::path {app.working_dir};
       BOOST_LOG(info) << "[IsolatedSession] Executing Do Cmd: [" << cmd.do_cmd
                       << "] elevated: " << cmd.elevated;
-      auto child = platf::run_command(
-        cmd.elevated,
-        true,
-        cmd.do_cmd,
-        working_dir,
-        runtime->env,
-        runtime->pipe.get(),
-        ec,
-        nullptr
-      );
+      const int ret = run_and_wait(cmd.elevated, cmd.do_cmd, working_dir, runtime->env, runtime->pipe.get(), ec);
       if (ec) {
         BOOST_LOG(error) << "[IsolatedSession] Could not start prep command: " << ec.message();
         return -1;
       }
-      child.wait();
-      if (child.exit_code() != 0) {
-        BOOST_LOG(error) << "[IsolatedSession] Prep command failed with code "
-                         << child.exit_code();
+      if (ret != 0) {
+        BOOST_LOG(error) << "[IsolatedSession] Prep command failed with code " << ret;
         return -1;
       }
       runtime->prep_completed = index + 1;
@@ -2862,7 +3082,7 @@ exec "$@"
 
     const int width = static_cast<int>(launch_session->width ? launch_session->width : 1920);
     const int height = static_cast<int>(launch_session->height ? launch_session->height : 1080);
-    const int refresh_hz = std::max(1, (launch_session->fps ? launch_session->fps : 60000) / 1000);
+    const int refresh_hz = std::max<int>(1, VDISPLAY::refreshRateHz(hermes_kms_rate(*launch_session)));
     const auto connector = VDISPLAY::getHermesKmsConnectorName(runtime->display_name);
     std::string launch_command;
 
@@ -3378,8 +3598,7 @@ exec "$@"
       return 503;
     }
 
-    runtime->env["APOLLO_APP_STATUS"] = "RUNNING";
-    runtime->env["HERMES_APP_STATUS"] = "RUNNING";
+    set_app_status(runtime->env, "RUNNING");
     for (size_t index = 0; index < app.detached.size(); ++index) {
       std::error_code ec;
       // One scope per command, because each becomes a unit and two units
@@ -3390,18 +3609,8 @@ exec "$@"
       }
     }
 
-    {
-      std::lock_guard<std::mutex> probe_lock(encoder_probe_mutex);
-      const auto previous_output = config::video.output_name;
-      auto mapped_name = display_device::map_display_name(runtime->display_name);
-      config::video.output_name = mapped_name.empty() ? runtime->display_name : std::move(mapped_name);
-      auto restore_output = util::fail_guard([&]() {
-        config::video.output_name = previous_output;
-      });
-      if (rtsp_stream::session_count() == 0 && video::probe_encoders(launch_session->prefer_vulkan_video) &&
-          !config::video.ignore_encoder_probe_failure) {
-        return 503;
-      }
+    if (!encoder_works_on_display(runtime->display_name, launch_session->prefer_vulkan_video)) {
+      return 503;
     }
     if (launch_was_cancelled()) {
       return 503;
@@ -3558,6 +3767,13 @@ exec "$@"
     // it, behind a timeout. The runtimes are snapshotted under the lock, the
     // lock is dropped for the ask, and only entries that still map to the
     // same runtime afterwards are erased.
+    //
+    // The control thread calls this for every message it receives, and asking
+    // can take milliseconds, so "running" holds for a second. No client gets
+    // its input through while it waits here, and a wait longer than the ping
+    // timeout ends healthy streams. A broker that hangs is therefore given up
+    // on quickly and asked less often; its sessions count as running until it
+    // says otherwise.
     std::vector<std::shared_ptr<isolated_runtime_t>> runtimes;
     {
       std::lock_guard<std::mutex> lock(isolated_runtimes_mutex);
@@ -3566,12 +3782,16 @@ exec "$@"
           runtimes.push_back(runtime);
         }
       }
+      if (!runtimes.empty() && isolated_running_until && std::chrono::steady_clock::now() < *isolated_running_until) {
+        return true;
+      }
     }
 
     bool isolated_running = false;
+    std::chrono::milliseconds broker_budget = 250ms;
     std::vector<std::shared_ptr<isolated_runtime_t>> stopped;
     for (const auto &runtime : runtimes) {
-      if (isolated_runtime_running(runtime)) {
+      if (isolated_runtime_running(runtime, &broker_budget)) {
         isolated_running = true;
       } else {
         stopped.push_back(runtime);
@@ -3586,6 +3806,10 @@ exec "$@"
           isolated_runtimes.erase(it);
         }
       }
+      isolated_running_until.reset();
+      if (isolated_running && stopped.empty()) {
+        isolated_running_until = std::chrono::steady_clock::now() + (broker_budget > 0ms ? 1s : 5s);
+      }
     }
     for (const auto &runtime : stopped) {
       stop_isolated_runtime(runtime);
@@ -3593,7 +3817,7 @@ exec "$@"
     if (isolated_running) {
       return true;
     }
-    return running() != 0;
+    return app_running(true) != 0;
   }
 
   boost::process::v1::environment proc_t::get_session_env(uint32_t launch_session_id) {
@@ -3602,7 +3826,7 @@ exec "$@"
     if (it != isolated_runtimes.end() && it->second) {
       return it->second->env;
     }
-    return _env;
+    return get_env();
   }
 
   std::vector<proc_t::isolated_session_t> proc_t::list_isolated() {
@@ -3747,14 +3971,15 @@ exec "$@"
       if (runtime->stopping.load()) {
         return false;
       }
-      if (runtime->detached_drm_hdr.has_value() && *runtime->detached_drm_hdr != launch_session->enable_hdr) {
-        launch_session->launch_error_message = "Start a fresh Detached desktop to change HDR on its virtual monitor.";
-        return false;
+      if (runtime->detached_drm_hdr.has_value()) {
+        // The monitor keeps the HDR it was started with. An SDR client of an
+        // HDR desktop gets its picture tone-mapped by the encoder.
+        follow_detached_hdr(*runtime->detached_drm_hdr, *launch_session);
       }
       const auto helper = find_detached_session_tool();
       const int width = static_cast<int>(launch_session->width ? launch_session->width : 1920);
       const int height = static_cast<int>(launch_session->height ? launch_session->height : 1080);
-      const int refresh = launch_session->fps ? launch_session->fps : 60000;
+      const int refresh = runtime->detached_drm_hdr ? hermes_kms_rate(*launch_session) : launch_session->fps ? launch_session->fps : 60000;
       std::vector<std::string> command {helper, "--configure-output", runtime->runtime_dir, std::to_string(width), std::to_string(height), std::to_string(refresh)};
       const bool hdr = runtime->detached_drm_hdr.value_or(false);
       if (hdr) {
@@ -3805,39 +4030,86 @@ exec "$@"
     return true;
   }
 
+  bool proc_t::wait_until_settled(std::chrono::milliseconds timeout, std::optional<std::uint64_t> launch) {
+    std::unique_lock lock {shared_app_mutex};
+    return shared_app_changed.wait_for(lock, timeout, [this, launch]() {
+      return _phase == app_phase_e::settled || (launch && *launch != _launch);
+    });
+  }
+
+  std::uint64_t proc_t::current_launch() const {
+    std::lock_guard lock {shared_app_mutex};
+    return _launch;
+  }
+
+  void proc_t::begin_launch() {
+    ++_launch;
+    _launch_pending = true;
+    _phase = app_phase_e::closing;
+  }
+
+  void proc_t::finish_launch(bool started) {
+    if (!started) {
+      ++_launch;
+    }
+    _launch_pending = false;
+    _phase = app_phase_e::settled;
+  }
+
+  void proc_t::set_phase(app_phase_e phase) {
+    {
+      std::lock_guard lock {shared_app_mutex};
+      _phase = phase;
+      _exited = _exited && phase != app_phase_e::settled;
+    }
+    shared_app_changed.notify_all();
+  }
+
   int proc_t::execute(const ctx_t& app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
-    if (_app_id == input_only_app_id) {
-      terminate(false, false);
+    {
+      std::unique_lock lock {shared_app_mutex};
+      if (!shared_app_changed.wait_for(lock, shared_app_wait, [this]() {
+            return _phase == app_phase_e::settled;
+          })) {
+        launch_session->launch_error_message = "Another app is still starting or closing on this host. Please try again.";
+        return 503;
+      }
+      begin_launch();
+      launch_session->app_launch = _launch;
+    }
+    shared_app_changed.notify_all();
+    bool started = false;
+    auto settle = util::fail_guard([this, &started]() {
+      {
+        std::lock_guard lock {shared_app_mutex};
+        finish_launch(started);
+      }
+      shared_app_changed.notify_all();
+    });
+
+    const bool was_input_only = _app_id == input_only_app_id;
+    // Ensure starting from a clean slate
+    tear_down(false);
+    if (was_input_only) {
       std::this_thread::sleep_for(1s);
-    } else {
-      // Ensure starting from a clean slate
-      terminate(false, false);
     }
 
-    _app = app;
-    _app_id = util::from_view(app.id);
-    _app_name = app.name;
+    {
+      std::lock_guard lock {shared_app_mutex};
+      _phase = app_phase_e::launching;
+      _app = app;
+      _app_id = util::from_view(app.id);
+      _app_name = app.name;
+    }
+    shared_app_changed.notify_all();
     _launch_session = launch_session;
     allow_client_commands = app.allow_client_commands;
 
-    uint32_t client_width = launch_session->width ? launch_session->width : 1920;
-    uint32_t client_height = launch_session->height ? launch_session->height : 1080;
-
-    uint32_t render_width = client_width;
-    uint32_t render_height = client_height;
-
     const int scale_factor =
       decide_scale_factor(_app, *launch_session, config::video.default_scale_factor).percent;
-
-    if (scale_factor != 100) {
-      render_width *= ((float)scale_factor / 100);
-      render_height *= ((float)scale_factor / 100);
-
-      // Chop the last bit to ensure the scaled resolution is even numbered
-      // Most odd resolutions won't work well
-      render_width &= ~1;
-      render_height &= ~1;
-    }
+    const auto display_mode = virtual_display_mode(_app, *launch_session);
+    const uint32_t render_width = display_mode.width;
+    const uint32_t render_height = display_mode.height;
 
     launch_session->width = render_width;
     launch_session->height = render_height;
@@ -3853,7 +4125,8 @@ exec "$@"
       }
       // Restore to user defined output name
       config::video.output_name = this->initial_display;
-      terminate();
+      tear_down(false);
+      refresh(config::stream.file_apps, false);
       display_device::revert_configuration();
     });
 
@@ -3940,7 +4213,7 @@ exec "$@"
 
     bool session_scoped_display_prepared = false;
     if (needs_virtual_display &&
-        config::video.virtual_display_backend == "hermes_kms" &&
+        VDISPLAY::sharedMultiOutputBackendSelected() &&
         config::video.hermes_kms_multi_output) {
       if (const int result = prepare_session_virtual_display(launch_session, false); result != 0) {
         return result;
@@ -3948,7 +4221,7 @@ exec "$@"
       session_scoped_display_prepared = true;
       this->virtual_display = true;
       this->display_name = launch_session->display_name;
-      config::video.output_name = display_device::map_display_name(this->display_name);
+      config::video.output_name = this->display_name;
     }
 
     if (needs_virtual_display && !session_scoped_display_prepared) {
@@ -3958,11 +4231,6 @@ exec "$@"
       }
 
       if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
-        // Try set the render adapter matching the capture adapter if user has specified one
-        if (!config::video.adapter_name.empty()) {
-          VDISPLAY::setRenderAdapterByName(config::video.adapter_name);
-        }
-
         std::string device_name;
         std::string device_uuid_str;
         uuid_util::uuid_t device_uuid;
@@ -3990,15 +4258,8 @@ exec "$@"
 
         launch_session->display_guid = device_uuid;
 
-        int target_fps = launch_session->fps ? launch_session->fps : 60000;
-
-        if (target_fps < 1000) {
-          target_fps *= 1000;
-        }
-
-        if (config::video.double_refreshrate) {
-          target_fps *= 2;
-        }
+        const int target_fps = display_mode.fps;
+        log_limited_rate(*launch_session, target_fps);
 
         // Per-app virtual display layout: "mirror" overlaps the primary
         // output so the desktop is cloned, "exclusive" hands the desktop to
@@ -4154,12 +4415,19 @@ exec "$@"
       }
     }
 
+    if (session_scoped_display_prepared) {
+      // This display goes when its client disconnects, but the app stays. A
+      // later check must not look for it.
+      config::video.output_name.clear();
+    }
+
     std::string fps_str;
     char fps_buf[8];
     snprintf(fps_buf, sizeof(fps_buf), "%.3f", (float)launch_session->fps / 1000.0f);
     fps_str = fps_buf;
 
     // Add Stream-specific environment variables
+    std::unique_lock env_lock {shared_app_mutex};
     // Sunshine Compatibility
     _env["SUNSHINE_APP_ID"] = _app.id;
     _env["SUNSHINE_APP_NAME"] = _app.name;
@@ -4174,7 +4442,7 @@ exec "$@"
     _env["APOLLO_APP_ID"] = _app.id;
     _env["APOLLO_APP_NAME"] = _app.name;
     _env["APOLLO_APP_UUID"] = _app.uuid;
-    _env["APOLLO_APP_STATUS"] = "STARTING";
+    set_app_status(_env, "STARTING");
     _env["APOLLO_CLIENT_UUID"] = launch_session->unique_id;
     _env["APOLLO_CLIENT_NAME"] = launch_session->device_name;
     _env["APOLLO_CLIENT_WIDTH"] = std::to_string(render_width);
@@ -4194,7 +4462,6 @@ exec "$@"
     _env["HERMES_APP_ID"] = _app.id;
     _env["HERMES_APP_NAME"] = _app.name;
     _env["HERMES_APP_UUID"] = _app.uuid;
-    _env["HERMES_APP_STATUS"] = "STARTING";
     _env["HERMES_CLIENT_UUID"] = launch_session->unique_id;
     _env["HERMES_CLIENT_NAME"] = launch_session->device_name;
     _env["HERMES_CLIENT_WIDTH"] = std::to_string(render_width);
@@ -4261,6 +4528,7 @@ exec "$@"
     }
     _env["SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS"] = launch_session->surround_params;
     _env["APOLLO_CLIENT_AUDIO_SURROUND_PARAMS"] = launch_session->surround_params;
+    env_lock.unlock();
 
     if (!_app.output.empty() && _app.output != "null"sv) {
       _pipe.reset(fopen(_app.output.c_str(), "a"));
@@ -4282,7 +4550,7 @@ exec "$@"
                                               find_working_directory(cmd.do_cmd, _env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << cmd.do_cmd << "] elevated: " << cmd.elevated;
-      auto child = platf::run_command(cmd.elevated, true, cmd.do_cmd, working_dir, _env, _pipe.get(), ec, nullptr);
+      const int ret = run_and_wait(cmd.elevated, cmd.do_cmd, working_dir, _env, _pipe.get(), ec);
 
       if (ec) {
         BOOST_LOG(error) << "Couldn't run ["sv << cmd.do_cmd << "]: System: "sv << ec.message();
@@ -4294,15 +4562,15 @@ exec "$@"
         }
       }
 
-      child.wait();
-      auto ret = child.exit_code();
       if (ret != 0 && ec != std::errc::permission_denied) {
         BOOST_LOG(error) << '[' << cmd.do_cmd << "] failed with code ["sv << ret << ']';
         return -1;
       }
     }
 
-    _env["APOLLO_APP_STATUS"] = "RUNNING";
+    env_lock.lock();
+    set_app_status(_env, "RUNNING");
+    env_lock.unlock();
 
     // Parse exactly as application commands are parsed elsewhere. Quoted
     // executable paths and Flatpak Steam entries must not silently miss this.
@@ -4398,7 +4666,7 @@ exec "$@"
           BOOST_LOG(error) << "Gamescope launch mode was requested, but gamescope is not available in PATH";
           return -1;
         } else {
-          const int gamescope_fps = std::max(1, (launch_session->fps ? launch_session->fps : 60000) / 1000);
+          const int gamescope_fps = std::max<int>(1, VDISPLAY::refreshRateHz(launch_session->fps ? launch_session->fps : 60000));
           // This path is only used when a client explicitly requested Gamescope
           // on a desktop session. The primary session path above has already
           // created/activated the virtual display, and Gamescope is nested in
@@ -4422,6 +4690,7 @@ exec "$@"
             if (help && platf::gamescope::takes_hdr_args(*help)) {
               hdr_args = std::format(" {}", platf::gamescope::hdr_args);
               if (!_env.count("DXVK_HDR") && std::ranges::any_of(platf::gamescope::system_layer_directories(), platf::gamescope::has_wsi_layer)) {
+                std::lock_guard lock {shared_app_mutex};
                 _hdr_restore.emplace_back("DXVK_HDR", std::nullopt);
                 _env["DXVK_HDR"] = "1";
               }
@@ -4466,6 +4735,7 @@ exec "$@"
 
 
     fg.disable();
+    started = true;
 
 #if defined HERMES_TRAY && HERMES_TRAY >= 1
     system_tray::update_tray_playing(_app.name);
@@ -4475,21 +4745,31 @@ exec "$@"
   }
 
   int proc_t::running() {
+    return app_running(false);
+  }
+
+  int proc_t::app_running(bool for_streams) {
     // On POSIX OSes, we must periodically wait for our children to avoid
     // them becoming zombies. This must be synchronized carefully with
     // calls to bp::wait() and platf::process_group_running() which both
     // invoke waitpid() under the hood.
     auto reaper = util::fail_guard([]() {
-      // A bounded command (kscreen-doctor and the like) reaps its own child.
-      // Reaping it here would take its exit status, and its complete reply
-      // would be thrown away. Skip this round while one runs; whatever exits
-      // meanwhile is reaped on a later call.
-      std::unique_lock lock {platf::bounded_command::reap_mutex(), std::try_to_lock};
-      if (!lock) {
-        return;
-      }
-      while (waitpid(-1, nullptr, WNOHANG) > 0);
+      platf::bounded_command::reap_strays();
     });
+
+    // The control thread asks this for every message, so it never waits here
+    // for a thread that is starting or ending the app.
+    std::unique_lock lock {shared_app_mutex};
+    if (_phase != app_phase_e::settled) {
+      if (_phase == app_phase_e::closing) {
+        return _app_id;
+      }
+      if (for_streams && !std::exchange(_streams_know, true)) {
+        lock.unlock();
+        shared_app_changed.notify_all();
+      }
+      return 0;
+    }
 
     if (placebo) {
       return _app_id;
@@ -4504,30 +4784,51 @@ exec "$@"
       BOOST_LOG(info) << "Adjust this behavior in the Applications tab or apps.json if this is not what you want."sv;
       placebo = true;
 
+      const int app_id = _app_id;
     #if defined HERMES_TRAY && HERMES_TRAY >= 1
-      if (_process.native_exit_code() != 0) {
-        system_tray::update_tray_launch_error(proc::proc.get_last_run_app_name(), _process.native_exit_code());
+      const int exit_code = _process.native_exit_code();
+      lock.unlock();
+      if (exit_code != 0) {
+        system_tray::update_tray_launch_error(proc::proc.get_last_run_app_name(), exit_code);
       }
     #endif
 
-      return _app_id;
+      return app_id;
     }
 
-    // Perform cleanup actions now if needed
+    // Perform cleanup actions now if needed. Claimed under the lock that saw
+    // the app gone, so only one thread does it.
     if (_process) {
-      terminate();
+      _phase = app_phase_e::closing;
+      if (for_streams) {
+        // Processes that don't close and undo commands can take minutes. The
+        // streams end once the processes are gone.
+        try {
+          app_cleanup = std::async(std::launch::async, [this]() {
+            end_app(false, true, true);
+          });
+          _exited = true;
+          _streams_know = false;
+          return _app_id;
+        } catch (const std::system_error &error) {
+          BOOST_LOG(warning) << "Could not start a thread to clean up after the app: "sv << error.what();
+        }
+      }
+      lock.unlock();
+      end_app(false, true);
     }
 
     return 0;
   }
 
   void proc_t::resume() {
+    std::lock_guard lock {shared_app_mutex};
     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";
 
     if (!_app.state_cmds.empty()) {
       auto exec_thread = std::thread([cmd_list = _app.state_cmds, app_working_dir = _app.working_dir, _env = _env]() mutable {
 
-        _env["APOLLO_APP_STATUS"] = "RESUMING";
+        set_app_status(_env, "RESUMING");
 
         std::error_code ec;
         auto _state_resume_it = std::begin(cmd_list);
@@ -4544,16 +4845,13 @@ exec "$@"
                                                   find_working_directory(cmd.do_cmd, _env) :
                                                   boost::filesystem::path(app_working_dir);
           BOOST_LOG(info) << "Executing Resume Cmd: ["sv << cmd.do_cmd << "] elevated: " << cmd.elevated;
-          auto child = platf::run_command(cmd.elevated, true, cmd.do_cmd, working_dir, _env, nullptr, ec, nullptr);
+          const int ret = run_and_wait(cmd.elevated, cmd.do_cmd, working_dir, _env, nullptr, ec);
 
           if (ec) {
             BOOST_LOG(error) << "Couldn't run ["sv << cmd.do_cmd << "]: System: "sv << ec.message();
             break;
           }
 
-          child.wait();
-
-          auto ret = child.exit_code();
           if (ret != 0 && ec != std::errc::permission_denied) {
             BOOST_LOG(error) << '[' << cmd.do_cmd << "] failed with code ["sv << ret << ']';
             break;
@@ -4571,9 +4869,20 @@ exec "$@"
       return;
     }
 
+    std::unique_lock lock {shared_app_mutex};
+    if (_exited) {
+      BOOST_LOG(info) << "The app ended by itself, do not run pause commands.";
+      return;
+    }
     if (_app.terminate_on_pause) {
       BOOST_LOG(info) << "Terminating app [" << _app_name << "] when all clients are disconnected. Pause commands are skipped.";
-      terminate();
+      // Otherwise another thread is ending it. Waiting for a launch here would
+      // end the new app, and hold up everyone who needs the list of streams.
+      if (_phase == app_phase_e::settled) {
+        _phase = app_phase_e::closing;
+        lock.unlock();
+        end_app(false, true);
+      }
       return;
     }
 
@@ -4581,7 +4890,7 @@ exec "$@"
 
     if (!_app.state_cmds.empty()) {
       auto exec_thread = std::thread([cmd_list = _app.state_cmds, app_working_dir = _app.working_dir, _env = _env]() mutable {
-        _env["APOLLO_APP_STATUS"] = "PAUSING";
+        set_app_status(_env, "PAUSING");
 
         std::error_code ec;
         auto _state_pause_it = std::begin(cmd_list);
@@ -4598,16 +4907,13 @@ exec "$@"
                                                   find_working_directory(cmd.undo_cmd, _env) :
                                                   boost::filesystem::path(app_working_dir);
           BOOST_LOG(info) << "Executing Pause Cmd: ["sv << cmd.undo_cmd << "] elevated: " << cmd.elevated;
-          auto child = platf::run_command(cmd.elevated, true, cmd.undo_cmd, working_dir, _env, nullptr, ec, nullptr);
+          const int ret = run_and_wait(cmd.elevated, cmd.undo_cmd, working_dir, _env, nullptr, ec);
 
           if (ec) {
             BOOST_LOG(error) << "Couldn't run ["sv << cmd.undo_cmd << "]: System: "sv << ec.message();
             break;
           }
 
-          child.wait();
-
-          auto ret = child.exit_code();
           if (ret != 0 && ec != std::errc::permission_denied) {
             BOOST_LOG(error) << '[' << cmd.undo_cmd << "] failed with code ["sv << ret << ']';
             break;
@@ -4619,13 +4925,91 @@ exec "$@"
     }
 
 #if defined HERMES_TRAY && HERMES_TRAY >= 1
+    lock.unlock();
     system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
 #endif
   }
 
-  void proc_t::terminate(bool immediate, bool needs_refresh) {
+  bool proc_t::terminate(bool immediate, bool needs_refresh) {
+    return terminate_launch(current_launch(), immediate, needs_refresh);
+  }
+
+  bool proc_t::terminate_launch(std::uint64_t launch, bool immediate, bool needs_refresh) {
+    {
+      std::unique_lock lock {shared_app_mutex};
+      // An app that is starting is ended once it runs.
+      shared_app_changed.wait_for(lock, shared_app_wait, [this, launch]() {
+        return _launch != launch || !_launch_pending;
+      });
+      if (_launch != launch) {
+        BOOST_LOG(info) << "The app to close is gone already."sv;
+        return true;
+      }
+      if (_phase != app_phase_e::settled) {
+        BOOST_LOG(info) << (_launch_pending ? "The app is still starting; not closing it."sv : "The app is already closing."sv);
+        return !_launch_pending;
+      }
+      _phase = app_phase_e::closing;
+    }
+    end_app(immediate, needs_refresh);
+    return true;
+  }
+
+  bool proc_t::quit_launch(std::uint64_t launch, const std::function<void()> &end_streams) {
+    {
+      std::unique_lock lock {shared_app_mutex};
+      shared_app_changed.wait_for(lock, shared_app_wait, [this, launch]() {
+        return _launch != launch || _phase == app_phase_e::settled;
+      });
+      if (_launch != launch) {
+        BOOST_LOG(info) << "The app to quit is gone already."sv;
+        return true;
+      }
+      if (_phase != app_phase_e::settled) {
+        // The thread that is ending the app also puts the display back. The
+        // streams end with the app, or, while an isolated session runs, when
+        // their clients leave.
+        BOOST_LOG(info) << (_launch_pending ? "The app is still starting; not closing it."sv : "The app is already closing."sv);
+        return !_launch_pending;
+      }
+      _phase = app_phase_e::closing;
+    }
+    auto settle = util::fail_guard([this]() {
+      set_phase(app_phase_e::settled);
+    });
+    if (end_streams) {
+      end_streams();
+    }
+    if (_app_id > 0) {
+      tear_down(false);
+      refresh(config::stream.file_apps, false);
+    }
+    display_device::revert_configuration();
+    return true;
+  }
+
+  void proc_t::end_app(bool immediate, bool needs_refresh, bool tell_streams) {
+    auto settle = util::fail_guard([this]() {
+      set_phase(app_phase_e::settled);
+    });
+    tear_down(immediate);
+    if (needs_refresh) {
+      refresh(config::stream.file_apps, false);
+    }
+    if (tell_streams) {
+      // An app that starts before the control thread looks would take over the
+      // streams of this one.
+      std::unique_lock lock {shared_app_mutex};
+      shared_app_changed.wait_for(lock, tell_streams_wait, [this]() {
+        return _streams_know;
+      });
+    }
+  }
+
+  void proc_t::tear_down(bool immediate) {
     std::error_code ec;
-    placebo = false;
+    // Without a process of its own, the app is gone at once.
+    set_phase(std::exchange(placebo, false) ? app_phase_e::cleaning : app_phase_e::closing);
 
     // Put back the touch and pen binding a physical-monitor session made.
     VDISPLAY::endPhysicalOutputSession();
@@ -4637,7 +5021,11 @@ exec "$@"
     _process = boost::process::v1::child();
     _process_group = boost::process::v1::group();
 
-    _env["APOLLO_APP_STATUS"] = "TERMINATING";
+    {
+      std::lock_guard lock {shared_app_mutex};
+      set_app_status(_env, "TERMINATING");
+    }
+    set_phase(app_phase_e::cleaning);
 
     for (; _app_prep_it != _app_prep_begin; --_app_prep_it) {
       auto &cmd = *(_app_prep_it - 1);
@@ -4651,7 +5039,14 @@ exec "$@"
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << cmd.undo_cmd << ']';
       boost::process::v1::group undo_group;
+      // The control thread reaps children meanwhile; this one's status is read here.
+      std::optional<platf::bounded_command::waited_child_t> waited;
+      std::shared_lock reap_lock {platf::bounded_command::reap_mutex()};
       auto child = platf::run_command(cmd.elevated, true, cmd.undo_cmd, working_dir, _env, _pipe.get(), ec, &undo_group);
+      if (!ec) {
+        waited.emplace(static_cast<pid_t>(child.id()));
+      }
+      reap_lock.unlock();
 
       if (ec) {
         BOOST_LOG(warning) << "Undo command could not start: "sv << ec.message();
@@ -4680,10 +5075,13 @@ exec "$@"
 
     // Undo this app's frame limit, newest first, so a variable set twice ends
     // with the value it had before either.
-    restore_variables(_env, _frame_limit_restore);
-    _frame_limit_restore.clear();
-    restore_variables(_env, _hdr_restore);
-    _hdr_restore.clear();
+    {
+      std::lock_guard lock {shared_app_mutex};
+      restore_variables(_env, _frame_limit_restore);
+      _frame_limit_restore.clear();
+      restore_variables(_env, _hdr_restore);
+      _hdr_restore.clear();
+    }
 
     if (std::exchange(_reopen_desktop_steam, false)) {
       std::vector<std::string> environment;
@@ -4696,15 +5094,6 @@ exec "$@"
     }
 
     bool has_run = _app_id > 0;
-
-    // Revert HDR state
-    if (has_run && !mode_changed_display.empty()) {
-      if (VDISPLAY::setDisplayHDRByName(mode_changed_display.c_str(), initial_hdr)) {
-        BOOST_LOG(info) << "HDR reverted for display " << mode_changed_display;
-      } else {
-        BOOST_LOG(info) << "HDR revert failed for display " << mode_changed_display;
-      }
-    }
 
     bool used_virtual_display = vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK && _launch_session && _launch_session->virtual_display;
     const bool session_scoped_virtual_display =
@@ -4754,33 +5143,39 @@ exec "$@"
       config::video.output_name = initial_display;
     }
 
-    _app_id = -1;
-    _app_name.clear();
-    _app = {};
+    {
+      std::lock_guard lock {shared_app_mutex};
+      _app_id = 0;
+      _app_name.clear();
+      _app = {};
+      _env.erase("HERMES_INPUT_STATE_FILE");
+    }
     display_name.clear();
     initial_display.clear();
-    mode_changed_display.clear();
-    _env.erase("HERMES_INPUT_STATE_FILE");
     _launch_session.reset();
     virtual_display = false;
     allow_client_commands = false;
 
     if (_saved_input_config) {
-      config::input = *_saved_input_config;
+      // Only what the app replaced: clients may be typing, and that reads the rest.
+      config::input.controller = _saved_input_config->controller;
+      config::input.gamepad = _saved_input_config->gamepad;
       _saved_input_config.reset();
     }
+  }
 
-    if (needs_refresh) {
-      refresh(config::stream.file_apps, false);
+  std::vector<ctx_t> proc_t::get_apps() const {
+    std::lock_guard lock {shared_app_mutex};
+    return _apps;
+  }
+
+  void proc_t::reload(proc_t &&loaded, bool owns_app) {
+    std::lock_guard lock {shared_app_mutex};
+    _apps = std::move(loaded._apps);
+    // A running app keeps its environment; the reload after it ends brings the new one.
+    if (owns_app || (_phase == app_phase_e::settled && _app_id == 0)) {
+      _env = std::move(loaded._env);
     }
-  }
-
-  const std::vector<ctx_t> &proc_t::get_apps() const {
-    return _apps;
-  }
-
-  std::vector<ctx_t> &proc_t::get_apps() {
-    return _apps;
   }
 
   // Gets application image from application list.
@@ -4788,15 +5183,18 @@ exec "$@"
   // Returns default image if image configuration is not set.
   // Returns http content-type header compatible image type.
   std::string proc_t::get_app_image(int app_id) {
-    auto iter = std::find_if(_apps.begin(), _apps.end(), [&app_id](const auto app) {
+    std::unique_lock lock {shared_app_mutex};
+    auto iter = std::find_if(_apps.begin(), _apps.end(), [&app_id](const auto &app) {
       return app.id == std::to_string(app_id);
     });
     auto app_image_path = iter == _apps.end() ? std::string() : iter->image_path;
+    lock.unlock();
 
     return validate_app_image_path(app_image_path);
   }
 
   std::string proc_t::get_last_run_app_name() {
+    std::lock_guard lock {shared_app_mutex};
     return _app_name;
   }
 
@@ -4815,24 +5213,31 @@ exec "$@"
         // Only a desktop on a Hermes-KMS card of its own can be in HDR.
         .sdr_desktop = desktop && !runtime->detached_drm_hdr.has_value(),
         .started_in_sdr = desktop ? !runtime->detached_drm_hdr.value_or(true) : runtime->started_in_sdr,
+        .terminate_on_pause = runtime->app.terminate_on_pause,
+        .fixed_mode = !runtime->user_unit,
       };
     }
     if (const int app = running(); app <= 0 || std::to_string(app) != app_id) {
       return std::nullopt;
     }
+    std::lock_guard lock {shared_app_mutex};
     return running_app_t {
       .isolated = false,
       .virtual_display = virtual_display,
       .sdr_desktop = false,
       .started_in_sdr = _started_in_sdr && (!_app.cmd.empty() || !_app.detached.empty()),
+      .terminate_on_pause = _app.terminate_on_pause,
+      .fixed_mode = false,
     };
   }
 
   std::string proc_t::get_running_app_uuid() {
+    std::lock_guard lock {shared_app_mutex};
     return _app.uuid;
   }
 
   boost::process::environment proc_t::get_env() {
+    std::lock_guard lock {shared_app_mutex};
     return _env;
   }
 
@@ -5377,7 +5782,7 @@ exec "$@"
       changed = true;
     }
     if (changed && persist) {
-      file_handler::write_file(fileName.c_str(), fileTree.dump(4));
+      file_handler::update_file(fileName, fileTree.dump(4));
     }
   }
 
@@ -5657,7 +6062,7 @@ exec "$@"
       return std::nullopt;
     }
 
-    if (fail_count > 0) {
+    if (fail_count > 0 || !loaded) {
       BOOST_LOG(warning) << "No applications configured, adding fallback Desktop entry.";
       proc::ctx_t ctx;
       ctx.idx = std::to_string(i);
@@ -5784,13 +6189,16 @@ exec "$@"
       proc.terminate(false, false);
     }
 
+    // One reload at a time, or an older one could put its list over a newer one.
+    static std::mutex refresh_mutex;
+    std::lock_guard refresh_lock {refresh_mutex};
 
     // At startup there is no list to keep, so a file that can't be loaded
     // still gives the fallback Desktop entry.
     auto proc_opt = proc::parse(file_name, proc.get_apps().empty());
 
     if (proc_opt) {
-      proc = std::move(*proc_opt);
+      proc.reload(std::move(*proc_opt), !needs_terminate);
     }
   }
 

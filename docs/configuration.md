@@ -50,7 +50,7 @@ Use the configuration UI or edit the `conf` file in a text editor. Use the examp
         <td colSpan={2}>`locale = en`</td>
     </tr>
     <tr>
-        <td rowSpan={20}>Choices</td>
+        <td rowSpan={22}>Choices</td>
         <td>bg</td>
         <td>Bulgarian</td>
     </tr>
@@ -81,6 +81,10 @@ Use the configuration UI or edit the `conf` file in a text editor. Use the examp
     <tr>
         <td>fr</td>
         <td>French</td>
+    </tr>
+    <tr>
+        <td>hu</td>
+        <td>Hungarian</td>
     </tr>
     <tr>
         <td>it</td>
@@ -121,6 +125,10 @@ Use the configuration UI or edit the `conf` file in a text editor. Use the examp
     <tr>
         <td>uk</td>
         <td>Ukranian</td>
+    </tr>
+    <tr>
+        <td>vi</td>
+        <td>Vietnamese</td>
     </tr>
     <tr>
         <td>zh</td>
@@ -1092,11 +1100,11 @@ alone. A game run without Steam Input then has no controller.
     </tr>
     <tr>
         <td>Default</td>
-        <td colSpan={2}>`enabled`</td>
+        <td colSpan={2}>`disabled`</td>
     </tr>
     <tr>
         <td>Example</td>
-        <td colSpan={2}>`enable_input_only_mode = disabled`</td>
+        <td colSpan={2}>`enable_input_only_mode = enabled`</td>
     </tr>
   </tbody>
 </table>
@@ -1422,7 +1430,7 @@ Selects which Linux virtual-display driver Hermes uses for new virtual-display s
 <code>none</code>.
 
 Several features exist only with <code>hermes_kms</code>: zero-copy capture on AMD/Intel,
-HDR10 on a virtual display, <code>hermes_kms_multi_output</code>,
+HDR10 on a virtual display, <code>hermes_kms_multi_output</code> (except on Hyprland),
 <code>hermes_kms_isolated_sessions</code>, streaming before login, and the driver's
 capture counters in diagnostics. It needs Hermes-KMS v0.4.0 or newer; Hermes does not fall
 back to EVDI when it is selected but unavailable.
@@ -1453,12 +1461,30 @@ case. It also stops Hermes reporting readiness problems for a driver that host n
         <td>Description</td>
         <td colSpan={2}>
 
-Enables the experimental shared-desktop multi-output Hermes-KMS
-path. Each simultaneously connected client receives a separate
-virtual output and capture pipeline, but all outputs remain part of
-the host compositor and desktop session. Requires Hermes-KMS UAPI 8
-or newer loaded with more than one output, for example
-<code>initial_enabled=0 outputs=2</code>.
+Enables the experimental shared-desktop multi-output path. Each
+simultaneously connected client receives a separate virtual output
+and capture pipeline, but all outputs remain part of the host
+compositor and desktop session - every client shares the one seat,
+its input devices and its audio, exactly as if each client were an
+extra monitor plugged into the host, and a client joining later gets
+its output then. Only sessions that ask for a virtual display take
+part; this option never makes a session ask for one.
+
+An output per client can be minted two ways. On a Hermes-KMS device
+it requires v0.4.0 or newer (UAPI 11) loaded with more than one output, for
+example <code>initial_enabled=0 outputs=2</code>. On Hyprland no
+device is involved at all: the selected backend is Hyprland's own
+headless output whatever backend name is configured, it creates one
+output per request with no fixed pool to exhaust, and each client is
+assigned its own - verified with two Hestia clients connected at
+once, each streaming a different output of the same
+host session. On Hyprland both <code>evdi</code> and
+<code>hermes_kms</code> work, and <code>none</code> opts out as it
+does everywhere else. While this option is on, even with one client,
+exclusive mode (<code>isolated_virtual_display_option</code> or an
+app's <code>virtual-display-layout = exclusive</code>) is ignored:
+each client gets its own output, so the physical monitors and other
+clients' outputs stay active.
 
     </td>
     </tr>
@@ -1470,8 +1496,17 @@ or newer loaded with more than one output, for example
         <td>Example</td>
         <td colSpan={2}>
 
+With a Hermes-KMS device:
+
 ```
 virtual_display_backend = hermes_kms
+hermes_kms_multi_output = true
+```
+
+On Hyprland:
+
+```
+virtual_display_backend = evdi
 hermes_kms_multi_output = true
 ```
 
@@ -1890,15 +1925,15 @@ An app on the <code>default</code> method with an explicit
   <tbody>
     <tr>
         <td>Description</td>
-        <td colSpan={2}>Resolution/mode to fall back to when the requested virtual-display mode cannot be applied. Empty leaves the fallback unset.</td>
+        <td colSpan={2}>The mode used when the client does not send one, or when an app is launched through the web UI.</td>
     </tr>
     <tr>
         <td>Default</td>
-        <td colSpan={2}></td>
+        <td colSpan={2}>`1920x1080x60`</td>
     </tr>
     <tr>
         <td>Example</td>
-        <td colSpan={2}>`fallback_mode = 1920x1080x60`</td>
+        <td colSpan={2}>`fallback_mode = 2560x1440x60`</td>
     </tr>
   </tbody>
 </table>
@@ -1995,7 +2030,7 @@ Legacy resolution and refresh-rate remapping rules.
   <tbody>
     <tr>
         <td>Description</td>
-        <td colSpan={2}>Double the streamed refresh rate where the client and pipeline support it.</td>
+        <td colSpan={2}>Create virtual displays at twice the refresh rate the client asks for. The streamed frame rate stays the same. With <code>hermes_kms</code>, the display goes no higher than the driver's <code>max_refresh_hz</code> module option (240 Hz by default).</td>
     </tr>
     <tr>
         <td>Default</td>
@@ -2042,7 +2077,7 @@ Legacy resolution and refresh-rate remapping rules.
     <tr>
         <td rowSpan={3}>Choices</td>
         <td>0</td>
-        <td>Use half the stream's FPS as the minimum target.</td>
+        <td>Use a fifth of the stream's FPS as the minimum target, but at least 10 FPS.</td>
     </tr>
     <tr>
         <td>1-1000</td>
@@ -2083,6 +2118,9 @@ KDE/KWin through KScreen, a Wayland compositor implementing the
 wlr-output-management protocol, or GNOME through Mutter's own
 DisplayConfig interface. On a compositor that offers none of them,
 exclusive mode logs a warning and the physical outputs stay on.
+On Hyprland the physical outputs can come back on during the
+stream, because Hyprland turns them on again whenever it reloads
+its monitor rules.
 
 :::
 
@@ -2121,17 +2159,42 @@ fullscreen game, move onto the virtual display.
 
 ### hestia_webtransport_port
 
-The UDP port for the experimental Hestia WebTransport endpoint. The
-default is 0, which disables the endpoint. This setting needs a
-[WebTransport-enabled build](building.md#experimental-hestia-webtransport).
+The UDP port of the experimental WebTransport route for Hestia. The default is
+0, which turns the route off. In the web UI, turn on **WebTransport for Hestia
+(experimental)** under **Configuration > Network**. It suggests the main port
+plus 14, which is `48003` with the default [port](#port), and shows whether
+Hermes listens on it. This setting needs a
+[build with WebTransport](building.md#experimental-hestia-webtransport), as in
+the Arch, Ubuntu and Fedora packages.
+
+~~~ini
+hestia_webtransport_port = 48003
+~~~
+
+Hestia uses the route only when it is turned on there too. Audio and video also
+stay available over GameStream, so a stream works without this port. A Hestia
+version that supports it pauses the GameStream copy while WebTransport plays.
+
+If the host has a firewall, allow the port from your home network:
+
+~~~bash
+# ufw
+sudo ufw allow from 192.168.0.0/16 to any port 48003 proto udp
+# firewalld
+sudo firewall-cmd --permanent --add-port=48003/udp && sudo firewall-cmd --reload
+~~~
+
+A container without host networking must publish the port as well. Hermes does
+not add it to its [UPnP](#upnp) mappings.
+
+If the port is in use when Hermes starts, it tries again every 30 seconds.
+Hermes does not use a port that a stream needs itself, which are the main port
+plus 9 to 13.
+
 The host uses its configured address family and checks the current paired
 certificate and direct Internet permission before allowing control requests
-or an explicitly requested media mirror.
-
-Only paired HTTPS capability requests on a permitted route receive the bound
-port. The GameStream ports keep serving existing clients. Hermes does not add
-this experimental port to its UPnP mappings.
-
+or an explicitly requested media mirror. Only paired HTTPS capability requests
+on a permitted route receive the bound port.
 
 ### hestia_browser_webtransport_port
 
@@ -2153,7 +2216,9 @@ keys in hex. Each key has 130 hexadecimal characters and begins with
 
 Hermes generates a dedicated 24-hour P-256 certificate in memory and renews
 it after 12 hours. Renewal stops the existing browser listener and rebinds
-the configured port with a fresh certificate. Native paired connections use
+the configured port with a fresh certificate, which ends the browser streams
+on it. While one is running, Hermes waits for it to finish and renews at the
+latest an hour before the certificate expires. Native paired connections use
 their existing listener.
 
 An authenticated web UI session can GET `/api/hestia/v1/browser/endpoint`
@@ -2234,7 +2299,7 @@ the host administrator.
   <tbody>
     <tr>
         <td>Description</td>
-        <td colSpan={2}>Hermes will attempt to open ports for streaming over the internet.</td>
+        <td colSpan={2}>Hermes asks the router to open the streaming ports, so clients outside the home can connect.</td>
     </tr>
     <tr>
         <td>Default</td>
@@ -2247,11 +2312,44 @@ the host administrator.
   </tbody>
 </table>
 
+#### Streaming from outside your home
+
+At home you don't need to open any port on the router. For streaming from elsewhere, a VPN is the safest way:
+
+1. **A VPN such as Tailscale or WireGuard.** Leave UPnP off and connect to the host's VPN address. Hermes'
+   ports stay closed to the internet.
+2. **UPnP.** Turn it on in the Web UI under **Configuration > Network**, save and apply. The log says
+   `Completed UPnP port mappings` when the router accepted them. That is not proof that the internet gets
+   through: some providers share one public address between customers, and then you usually need a VPN.
+   Turn UPnP off again when you no longer need it. The router normally closes everything within an hour; look at
+   its own list of forwarded ports to be sure.
+3. **Forwarding ports by hand.** Forward only the ports in the table on the same page, to this host only.
+   Don't put the host in the router's DMZ. Moonlight doesn't need the Web UI port.
+
+With open ports, anyone on the internet can try to connect. Before you open them:
+
+- Keep Hermes up to date.
+- Leave [origin_web_ui_allowed](#origin_web_ui_allowed) on `lan` or `pc`, so the Web UI refuses requests from the internet.
+- Leave [wan_encryption_mode](#wan_encryption_mode) on `1`, which encrypts video when the client asks for it,
+  or set `2` to refuse clients that don't encrypt.
+- Pair new devices at home, and unpair the ones you no longer use. Strangers can send pairing requests too:
+  enter a PIN only for a device you are pairing right now.
+- Under **Device Management**, edit each device that should connect from outside and turn on **Allow Direct
+  Internet Connections**. It is off by default, and a device without it is refused even when the ports are
+  open. Devices on a VPN don't need it.
+
+UPnP being off doesn't always mean closed. If the host has a public IPv6 address and the router lets incoming
+connections through, the same ports can be reached. Block them in the router's or the host's firewall, or set
+[address_family](#address_family) to `ipv4`.
+
+#### How the mapping works
+
 When enabled, UPnP also attempts forwarding through two routers (double NAT). Hermes selects the discovered
 IGD closest to the host's IPv4 address. If that router has a private WAN address and a suitable outer IGD is
 also discoverable, it maps the same ports there to the inner router's WAN address. Both hops follow `upnp`;
-there is no separate double-NAT switch. The application default remains disabled. Container installations
-seed `upnp = enabled` only when creating a configuration without that key.
+there is no separate double-NAT switch. UPnP is off by default, in containers too. Containers created
+with an older version have `upnp = enabled` in their configuration and keep it; turn it off in the Web UI
+under **Configuration > Network** if you only stream at home or over a VPN.
 
 This can avoid manual forwarding on both a personal router and an ISP router, allowing direct remote
 streaming without a VPN relay. Both routers must offer reachable UPnP services. It does not bypass ISP
@@ -2378,25 +2476,6 @@ single-address route (`/32`, `/128`, as Tailscale does) adds nothing to it. The 
     <tr>
         <td>wan</td>
         <td>Anyone may access the web ui</td>
-    </tr>
-  </tbody>
-</table>
-
-### external_ip
-
-<table>
-  <tbody>
-    <tr>
-        <td>Description</td>
-        <td colSpan={2}>If no external IP address is given, Hermes will attempt to automatically detect external ip-address.</td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colSpan={2}>Automatic</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colSpan={2}>`external_ip = 123.456.789.12`</td>
     </tr>
   </tbody>
 </table>
@@ -2699,7 +2778,8 @@ but at the cost of increasing bandwidth usage.
 Size FEC parity from what the client reports losing instead of using `fec_percentage` for every
 frame. Clients send `SS_FRAME_FEC_STATUS` for each block that needed parity or was dropped; the
 host keeps the worst of the last ten seconds and asks for the smallest redundancy that leaves a
-block unrecoverable less than 0.1% of the time. With `fec_percentage = 0` FEC stays off and this
+block unrecoverable less than 0.1% of the time, but never for less than `fec_percentage` (or
+`adaptive_fec_max_percentage`, if that is lower). With `fec_percentage = 0` FEC stays off and this
 option has no effect.
 
 A lossy second raises parity as soon as it is counted; lowering waits five seconds, so a single
@@ -2829,11 +2909,11 @@ at your desired streaming settings on your hardware.
     </tr>
     <tr>
         <td>Default</td>
-        <td colSpan={2}>`disabled`</td>
+        <td colSpan={2}>`enabled`</td>
     </tr>
     <tr>
         <td>Example</td>
-        <td colSpan={2}>`limit_framerate = enabled`</td>
+        <td colSpan={2}>`limit_framerate = disabled`</td>
     </tr>
   </tbody>
 </table>
@@ -2910,7 +2990,7 @@ Vulkan device is available.
 
 On Linux the captured image is converted to YCbCr with OpenGL and the encoder reads the result through
 Vulkan. On a host that encodes with VAAPI (AMD and Intel) the capture's GPU buffers are used in place,
-without a copy through system memory. On a host that encodes with NVENC, Hermes-KMS virtual displays are
+without a copy through system memory. On a host that encodes with NVENC or Vulkan Video, Hermes-KMS virtual displays are
 captured with a CPU copy and uploaded to the GPU for the conversion. If the GPU cannot share buffers
 between OpenGL and Vulkan, a capture into system memory is converted on the CPU instead, which costs
 several milliseconds per frame and more than a 4K frame at 60 fps allows.
@@ -3129,8 +3209,12 @@ NVIDIA cards. NvFBC does not have native Wayland support and does not work with 
         <td>wlr</td>
         <td>
 
-Capture for wlroots based Wayland compositors via wlr-screencopy-unstable-v1. It is possible to capture
-virtual displays in e.g. Hyprland using this method.
+Capture for wlroots based Wayland compositors via wlr-screencopy-unstable-v1. On a compositor without it,
+ext-image-copy-capture-v1 is used if it is available. It is possible to capture
+virtual displays in e.g. Hyprland using this method. For Hermes-KMS virtual displays, `wlr` applies only to outputs on
+the host's own desktop (isolated sessions and detached desktops keep KMS/private-endpoint capture) and captures SDR only:
+HDR requests are reported as SDR in session prepare with a client notice and logged with a host warning (except with the
+Vulkan Video encoder, which uses a different capture path).
 
     </td>
     </tr>
@@ -3209,7 +3293,8 @@ encoder probe.
 
 Start with SDR.
 Experimental HDR10 requires an active full-range 10-bit PQ scanout and
-HEVC Main10 or AV1 10-bit encode support. Separate cursor planes, scaling, HDR10+ and
+HEVC Main10 or AV1 10-bit encode support. If HDR is turned on during a stream
+and the scanout is 8-bit, the stream goes on in SDR. Separate cursor planes, scaling, HDR10+ and
 Dolby Vision are outside the Vulkan beta. A client can use its ordinary
 hardware decoder, such as Android MediaCodec. Client frame pacing works
 independently of the host encoder.
@@ -3457,35 +3542,6 @@ NVENC [encoder](#encoder).
   </tbody>
 </table>
 
-### nvenc_intra_refresh
-
-<table>
-  <tbody>
-    <tr>
-        <td>Description</td>
-        <td colSpan={2}>
-
-Enable NVENC intra-refresh, spreading intra-coded data across frames to smooth bitrate spikes instead of sending full keyframes.
-
-:::note
-
-Only applies to the NVIDIA NVENC [encoder](#encoder).
-
-:::
-
-    </td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colSpan={2}>`disabled`</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colSpan={2}>`nvenc_intra_refresh = enabled`</td>
-    </tr>
-  </tbody>
-</table>
-
 ## VA-API Encoder
 
 ### vaapi_strict_rc_buffer
@@ -3526,7 +3582,8 @@ This option only applies for H.264 and HEVC when using VA-API [encoder](#encoder
         <td>Description</td>
         <td colSpan={2}>
 
-FFmpeg VA-API quality (global_quality) option. -1 leaves the codec default; otherwise 0-8, where lower values mean higher quality.
+The driver's VA-API quality level, for H.264, HEVC and AV1. -1 leaves the driver's default. What 0-8 mean depends on the
+driver: on AMD (Mesa), 0 is the fastest and 1 is balanced. A slower level takes more encoding time per frame.
 
 :::note
 
@@ -3557,7 +3614,8 @@ Only applies when using the VA-API [encoder](#encoder).
 
 Rolling intra refresh: the encoder refreshes a band of rows in every frame, the whole picture every half
 second. A frame lost on the network then heals on its own, so Hermes offers reference frame invalidation
-and a client that lost frames keeps decoding instead of waiting for a key frame.
+and a client that lost frames keeps decoding instead of waiting for a key frame. This works for H.264
+and HEVC; AV1 recovers with a key frame.
 
 :::note
 

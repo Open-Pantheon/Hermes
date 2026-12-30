@@ -13,6 +13,8 @@
 #endif
 
 // standard includes
+#include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -205,6 +207,26 @@ namespace proc {
    */
   void apply_hdr_setting(const ctx_t &app, rtsp_stream::launch_session_t &launch_session);
 
+  /**
+   * Make a resume fit a Detached desktop whose monitor was started in HDR or in
+   * SDR for good. One in SDR streams in SDR, whatever the client asked for.
+   */
+  void follow_detached_hdr(bool desktop_hdr, rtsp_stream::launch_session_t &launch_session);
+
+  /// Variables an app's launch changed, and the value of each before, if it had one.
+  using environment_changes_t = std::vector<std::pair<std::string, std::optional<std::string>>>;
+
+  /**
+   * The environment an isolated app starts from: the host's without what the
+   * shared app's launch changed for that app only. Its frame limit, its HDR
+   * setting and its controllers are not the isolated app's.
+   */
+  boost::process::v1::environment isolated_app_environment(
+    boost::process::v1::environment env,
+    const environment_changes_t &shared_frame_limit,
+    const environment_changes_t &shared_hdr
+  );
+
   /** Who decided a launch's resolution scale. */
   enum class scale_factor_source_e {
     app_forced,   ///< The app forces its scale on every client.
@@ -219,6 +241,16 @@ namespace proc {
   };
 
   /**
+   * What happens to an app when its last stream ends: "ends_app",
+   * "runs_commands" (the app's pause or the device's undo commands) or
+   * "keeps_app". A client that wants to start its stream again by itself, in
+   * another mode, may only do so with the last one. Session prepare turns that
+   * into "disturbs_app" when the app goes on, but its display does not take
+   * another mode in place, or takes none at all.
+   */
+  const char *on_disconnect(const ctx_t &app, const crypto::named_cert_t &client);
+
+  /**
    * Decide a launch's resolution scale: an app that forces its scale wins,
    * then the client's, then the app's own when it is not 100, then the host
    * default.
@@ -230,6 +262,26 @@ namespace proc {
   );
 
   std::string_view describe(scale_factor_source_e source);
+
+  struct virtual_display_mode_t {
+    uint32_t width;
+    uint32_t height;
+    int fps;  ///< In mHz.
+  };
+
+  /**
+   * The rate (in mHz) of a virtual display for a client that asks for @p fps,
+   * twice that if @p doubled. Never above @p max_hz, which the driver refuses;
+   * a @p max_hz of 0 is no limit.
+   */
+  int display_refresh_rate(int fps, bool doubled, uint32_t max_hz);
+
+  /**
+   * The mode a client's virtual display gets: the size it asked for with the
+   * resolution scale applied, and its frame rate, doubled when the host is set
+   * to. Launch and resume must agree on it, or a reconnect changes the display.
+   */
+  virtual_display_mode_t virtual_display_mode(const ctx_t &app, const rtsp_stream::launch_session_t &launch_session);
 
   /**
    * Resolve a launch to the host session or an independent private session.
@@ -254,8 +306,6 @@ namespace proc {
 
     std::string display_name;
     std::string initial_display;
-    std::string mode_changed_display;
-    bool initial_hdr = false;
     bool virtual_display = false;
     bool allow_client_commands = false;
 
@@ -269,7 +319,23 @@ namespace proc {
 
     void launch_input_only();
 
+    /**
+     * Start an app on the host's desktop, after ending the one that runs there.
+     * While another thread starts or ends an app, this waits up to 10 s for it
+     * and then gives up with 503.
+     */
     int execute(const ctx_t& _app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session);
+
+    /**
+     * Wait until no thread is starting or ending the shared app, or until a
+     * newer launch than @p launch has begun when one is given.
+     * @return false when that has not happened after @p timeout.
+     */
+    bool wait_until_settled(std::chrono::milliseconds timeout, std::optional<std::uint64_t> launch = std::nullopt);
+
+    /// The number of the shared app's latest launch. Read it when a request to
+    /// close the app comes in, so that the request cannot end a later one.
+    std::uint64_t current_launch() const;
 
     /**
      * Allocate and activate one experimental Hermes-KMS output for a streaming
@@ -348,7 +414,10 @@ namespace proc {
     int running_for_client(const std::string &client_uuid);
     std::string running_app_uuid_for_client(const std::string &client_uuid);
 
-    /** True while either the legacy global app or an isolated runtime lives. */
+    /**
+     * True while either the legacy global app or an isolated runtime lives.
+     * For the control thread: it never waits here for the global app's cleanup.
+     */
     bool any_running();
 
     /** Copy the environment belonging to an isolated runtime, or the base env. */
@@ -378,14 +447,19 @@ namespace proc {
     );
 
     /**
+     * Never waits for another thread that starts or ends the app: 0 while one
+     * starts it, and from when its processes are gone while one ends it. The
+     * thread that finds the app gone cleans up after it.
      * @return `_app_id` if a process is running, otherwise returns `0`
      */
     int running();
 
     ~proc_t();
 
-    const std::vector<ctx_t> &get_apps() const;
-    std::vector<ctx_t> &get_apps();
+    /// A copy, which stays whole when the list is reloaded meanwhile.
+    std::vector<ctx_t> get_apps() const;
+    /// Take over the app list of a newly read apps.json, and its environment when no app uses the current one.
+    void reload(proc_t &&loaded, bool owns_app);
     std::string get_app_image(int app_id);
     std::string get_last_run_app_name();
     std::string get_running_app_uuid();
@@ -396,16 +470,69 @@ namespace proc {
       bool virtual_display;  ///< On a virtual display Hermes made for it on the desktop.
       bool sdr_desktop;  ///< On a private desktop that has no HDR.
       bool started_in_sdr;  ///< Its programs were started with HDR turned off.
+      bool terminate_on_pause;  ///< It ends with its last stream.
+      bool fixed_mode;  ///< Its display keeps the mode it was started with.
     };
 
     /// The app's state when it is running and this client can resume it.
     std::optional<running_app_t> running_app(const std::string &app_id, const std::string &client_uuid);
+
+    /// virtual_display_mode() for a client that resumes the running app.
+    virtual_display_mode_t resumed_display_mode(const rtsp_stream::launch_session_t &launch_session) const;
     boost::process::v1::environment get_env();
     void resume();
     void pause();
-    void terminate(bool immediate = false, bool needs_refresh = true);
+    /**
+     * End the shared app that runs or starts now. Returns at once when another
+     * thread is already ending it, and waits up to 10 s for one that is
+     * starting it.
+     * @return false when the app was still starting after that, and stays.
+     */
+    bool terminate(bool immediate = false, bool needs_refresh = true);
+    /// The same for the launch with this number only. True when it is over already.
+    bool terminate_launch(std::uint64_t launch, bool immediate = false, bool needs_refresh = true);
+    /**
+     * End a launch together with its streams, and put the host's display back.
+     * No other app can start meanwhile. Waits up to 10 s for a thread that is
+     * starting or ending the app, and leaves everything alone once a newer
+     * launch has begun.
+     * @return false when the app was still starting after that, and stays.
+     */
+    bool quit_launch(std::uint64_t launch, const std::function<void()> &end_streams = {});
 
   private:
+    /// What a thread is doing to the shared app. Whoever moves it away from
+    /// settled owns the app's process, undo commands and display until it
+    /// moves it back, and other threads leave them alone.
+    enum class app_phase_e {
+      settled,  ///< Nobody starts or ends it: it runs, or there is none.
+      launching,
+      closing,  ///< Being ended; its processes may still run.
+      cleaning,  ///< Being ended; its processes are gone.
+    };
+
+    void set_phase(app_phase_e phase);
+    /// Claim the app for a launch, or release it after one. Both with the lock held.
+    void begin_launch();
+    void finish_launch(bool started);
+    /// What running() returns. The control thread asks for_streams: an app that
+    /// ended by itself is then cleaned up on another thread.
+    int app_running(bool for_streams);
+    /// End the app and settle. For the thread that moved the phase to closing.
+    /// With tell_streams, not before the control thread saw that the app is gone.
+    void end_app(bool immediate, bool needs_refresh, bool tell_streams = false);
+    void tear_down(bool immediate);
+
+  #ifdef HERMES_TESTS
+    friend void seed_shared_app_for_test(const ctx_t &app, const std::string &command, std::optional<bool> previous_started);
+    friend void begin_launch_for_test();
+  #endif
+
+    app_phase_e _phase = app_phase_e::settled;
+    std::uint64_t _launch = 0;  ///< Counts launches. A failed one uses up its number.
+    bool _launch_pending = false;  ///< That launch has not finished yet.
+    bool _exited = false;  ///< The app ended by itself, and the control thread has it cleaned up.
+    bool _streams_know = false;  ///< The control thread saw that the app which ended by itself is gone.
     int _app_id = 0;
     std::string _app_name;
 
@@ -444,6 +571,18 @@ namespace proc {
   find_working_directory(const std::string &cmd, const boost::process::v1::environment &env);
 
   /**
+   * @brief Run a command and wait for it, however long it takes.
+   *
+   * The reaper in proc_t::running() leaves its exit status alone.
+   * @param ec Set when the command could not be started.
+   * @return The exit code, or -1 when there is none.
+   */
+  int run_and_wait(bool elevated, const std::string &cmd, boost::filesystem::path &working_dir, const boost::process::v1::environment &env, FILE *file, std::error_code &ec);
+
+  /// The same for a program from PATH and its arguments, which are passed on as they are.
+  int run_and_wait(const std::string &program, const std::vector<std::string> &arguments, boost::filesystem::path &working_dir, const boost::process::v1::environment &env, std::error_code &ec);
+
+  /**
    * @brief Calculate a stable id based on name and image data
    * @return Tuple of id calculated without index (for use if no collision) and one with.
    */
@@ -474,6 +613,12 @@ namespace proc {
    * This should be called early in startup to enable virtual display support.
    */
   void initVDisplayDriver();
+
+  /**
+   * @brief Find an encoder with a check on one display.
+   * @return false when none works there and the user has not chosen to ignore that. While a stream runs, nothing is checked.
+   */
+  bool encoder_works_on_display(const std::string &display_name, bool prefer_vulkan);
 
   /**
    * @brief Terminates all child processes in a process group.

@@ -4,8 +4,15 @@
  */
 #include "../tests_common.h"
 
+#include <atomic>
+#include <future>
 #include <src/config.h>
 #include <src/video.h>
+#include <thread>
+
+extern "C" {
+#include <libavutil/opt.h>
+}
 
 struct EncoderTest: PlatformTestSuite, testing::WithParamInterface<video::encoder_t *> {
   void SetUp() override {
@@ -37,6 +44,27 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_P(EncoderTest, ValidateEncoder) {
   // todo:: test something besides fixture setup
+}
+
+// With ignore_encoder_probe_failure, or for an input-only session, a stream can
+// start although no encoder was ever found.
+TEST(CaptureWithoutEncoder, EndsTheStreamInsteadOfTheHost) {
+  if (video::get_encoder_status().probed) {
+    GTEST_SKIP() << "An encoder was chosen earlier in this process";
+  }
+  video::capture(std::make_shared<safe::mail_raw_t>(), {}, nullptr);
+}
+
+// A packet can be sent after the encode session it came from is gone.
+TEST(PacketReplacement, OwnsItsBytes) {
+  std::string old = "old parameter set";
+  std::string fixed = "fixed parameter set";
+  const video::packet_raw_t::replace_t replacement {old, fixed};
+  old.assign(old.size(), '-');
+  fixed.assign(fixed.size(), '-');
+
+  EXPECT_EQ(replacement.old, "old parameter set");
+  EXPECT_EQ(replacement._new, "fixed parameter set");
 }
 
 // Verify that probing records a coherent, diagnostics-ready encoder status,
@@ -98,6 +126,26 @@ TEST(EncoderProbeWithoutDisplay, DecidesTheAdvertisedCodecs) {
   EXPECT_EQ(video::active_av1_mode >= 2, status.av1);
 }
 
+// A launch can go on after a failed probe and then needs the encoder found before.
+TEST(EncoderProbeWithoutDisplay, AFailedProbeKeepsTheEncoderFoundBefore) {
+  ASSERT_EQ(video::probe_encoders_without_display(), 0);
+  const auto hevc_mode = video::active_hevc_mode;
+  const auto av1_mode = video::active_av1_mode;
+
+  const auto configured = std::exchange(config::video.encoder, "vulkan");
+  const auto restore = util::fail_guard([&]() {
+    config::video.encoder = configured;
+  });
+  if (video::probe_encoders_without_display() == 0) {
+    GTEST_SKIP() << "Vulkan Video works here";
+  }
+
+  EXPECT_EQ(video::active_hevc_mode, hevc_mode);
+  EXPECT_EQ(video::active_av1_mode, av1_mode);
+  config::video.encoder = configured;
+  EXPECT_EQ(video::ensure_encoder_for_launch(false), 0);
+}
+
 namespace {
   video::config_t pyrowave_config(int width, int height, int framerate, int bitrate_kbps) {
     video::config_t config {};
@@ -109,6 +157,32 @@ namespace {
     return config;
   }
 }  // namespace
+
+// A capture restart frees the image that the encoder has not taken yet, while the encoder may be
+// taking it. The capture thread must not wait for another image: it is the one that makes them.
+TEST(CaptureRestart, DoesNotWaitForAnImageThatTheEncoderTookFirst) {
+  video::img_event_t::element_type images;
+  std::atomic_bool done {false};
+
+  std::thread encoder([&] {
+    while (!done) {
+      images.pop(std::chrono::milliseconds(0));
+    }
+  });
+  auto capture = std::async(std::launch::async, [&] {
+    for (int restart = 0; restart < 200000; ++restart) {
+      images.raise(std::make_shared<platf::img_t>());
+      video::discard_waiting_image(images);
+    }
+  });
+
+  // Reached only when the capture thread waits: the encoder takes images, but there are none.
+  EXPECT_EQ(capture.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+  images.stop();
+  capture.wait();
+  done = true;
+  encoder.join();
+}
 
 TEST(PyroWaveFrameBudget, SpreadsTheBitrateOverTheFrameRate) {
   // 300 Mbps at 60 fps: 5 Mbit, or 625000 bytes, per frame.
@@ -133,6 +207,26 @@ TEST(PyroWaveFrameBudget, KeepsAFloorForTinyBitrates) {
 
 TEST(PyroWaveFrameBudget, SurvivesAMissingFrameRateOrBitrate) {
   EXPECT_EQ(video::pyrowave_frame_budget(pyrowave_config(1280, 720, 0, 0)), 16u * 1024u);
+}
+
+// FFmpeg silently ignores an option its encoder does not have.
+TEST(EncoderOptions, ExistInFfmpeg) {
+  for (const auto *encoder : {&video::nvenc, &video::vaapi}) {
+    for (const auto *codec : {&encoder->h264, &encoder->hevc, &encoder->av1}) {
+      const auto *ffmpeg_encoder = avcodec_find_encoder_by_name(codec->name.c_str());
+      if (!ffmpeg_encoder) {
+        continue;
+      }
+      const auto *options = ffmpeg_encoder->priv_class;
+      for (const auto &option : codec->common_options) {
+        // Newer than some FFmpeg versions, and off by default.
+        if (option.name == "cbr_padding") {
+          continue;
+        }
+        EXPECT_TRUE(av_opt_find(&options, option.name.c_str(), nullptr, 0, AV_OPT_SEARCH_FAKE_OBJ)) << codec->name << ' ' << option.name;
+      }
+    }
+  }
 }
 
 TEST(ForceSdr, AnAppSetToSdrIsNeverStreamedInHdr) {
@@ -178,6 +272,7 @@ namespace {
   struct hdr_display_t: platf::display_t {
     bool hdr {true};
     bool supported {true};
+    std::string_view refusal;
     std::vector<float> peaks;
 
     platf::capture_e capture(const push_captured_image_cb_t &, const pull_free_image_cb_t &, bool *) override {
@@ -194,6 +289,10 @@ namespace {
 
     bool is_hdr() override {
       return hdr;
+    }
+
+    std::string_view hdr_stream_refusal() override {
+      return refusal;
     }
 
     bool get_hdr_metadata(SS_HDR_METADATA &metadata) override {
@@ -240,6 +339,23 @@ TEST(SdrToneMap, AnEncoderThatCannotConvertStillStreams) {
   hdr_display_t display;
   display.supported = false;
   EXPECT_TRUE(video::make_encode_device(display, video::software, stream_config(0)));
+}
+
+// An HDR client on Vulkan Video, when HDR is turned on in 8 bits during the stream.
+TEST(SdrToneMap, AnHdrClientGetsSdrWhenItsEncoderCannotTakeTheHdrPicture) {
+  hdr_display_t display;
+  display.refusal = "8-bit picture";
+  const auto device = video::make_encode_device(display, video::software, stream_config(1));
+  ASSERT_TRUE(device);
+  EXPECT_EQ(device->colorspace.colorspace, video::colorspace_e::rec709);
+  EXPECT_EQ(device->colorspace.bit_depth, 10u);
+  EXPECT_EQ(display.peaks, std::vector<float> {600});
+
+  // Nothing to convert once HDR is off again.
+  display.hdr = false;
+  display.peaks.clear();
+  ASSERT_TRUE(video::make_encode_device(display, video::software, stream_config(1)));
+  EXPECT_TRUE(display.peaks.empty());
 }
 
 TEST(SdrToneMap, PeakIsTheBrighterValueOrAFallback) {

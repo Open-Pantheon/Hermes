@@ -103,6 +103,9 @@ namespace video {
   using sws_t = util::safe_ptr<SwsContext, sws_freeContext>;
   using img_event_t = std::shared_ptr<safe::event_t<std::shared_ptr<platf::img_t>>>;
 
+  /// Frees the captured image that the encoder has not taken yet, if there is one. Never waits.
+  void discard_waiting_image(img_event_t::element_type &images);
+
   struct encoder_platform_formats_t {
     virtual ~encoder_platform_formats_t() = default;
     platf::mem_type_e dev_type;
@@ -308,7 +311,8 @@ namespace video {
 
     virtual void request_normal_frame() = 0;
 
-    virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+    /// @return Whether the client needs a key frame to recover, which the caller then requests.
+    virtual bool invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
   };
 
   // encoders
@@ -351,18 +355,19 @@ namespace video {
     virtual size_t data_size() = 0;
 
     struct replace_t {
-      std::string_view old;
-      std::string_view _new;
+      std::string old;
+      std::string _new;
 
       KITTY_DEFAULT_CONSTR_MOVE(replace_t)
 
-      replace_t(std::string_view old, std::string_view _new) noexcept:
-          old {std::move(old)},
-          _new {std::move(_new)} {
+      replace_t(std::string_view old, std::string_view _new):
+          old {old},
+          _new {_new} {
       }
     };
 
-    std::vector<replace_t> *replacements = nullptr;
+    /// Shared, because a packet can be sent after its encode session is gone.
+    std::shared_ptr<const std::vector<replace_t>> replacements;
     void *channel_data = nullptr;
     bool after_ref_frame_invalidation = false;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
@@ -454,6 +459,9 @@ namespace video {
   extern int active_av1_mode;
   extern bool last_encoder_probe_supported_ref_frames_invalidation;
   extern std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
+
+  /// The longest time between two pictures of a still screen, for a frame rate in thousandths.
+  std::chrono::nanoseconds longest_frame_gap(int encoding_framerate);
 
   void capture(
     safe::mail_t mail,

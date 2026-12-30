@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -188,6 +189,11 @@ namespace VDISPLAY {
    */
   HermesKmsMetrics getHermesKmsMetrics();
 
+  /** Whole Hz for a rate in mHz, rounded: 59.94 Hz is a 60 Hz mode, not a 59 Hz one. */
+  constexpr uint32_t refreshRateHz(uint32_t millihertz) {
+    return (millihertz + 500) / 1000;
+  }
+
   /**
    * @brief Initialize the virtual display driver.
    * @return DRIVER_STATUS indicating the result of initialization.
@@ -225,13 +231,6 @@ namespace VDISPLAY {
    * @return true if the ping thread was started successfully, false otherwise.
    */
   bool startPingThread(std::function<void()> failCb);
-
-  /**
-   * @brief Set the render adapter by name.
-   * @param adapterName The name of the adapter to use for rendering.
-   * @return true if the adapter was set successfully, false otherwise.
-   */
-  bool setRenderAdapterByName(const std::string &adapterName);
 
   /**
    * @brief Where the host compositor places a newly created virtual output.
@@ -613,6 +612,21 @@ namespace VDISPLAY {
   compositor_e compositorFromDesktopNames(const std::string &desktop_names);
 
   /**
+   * @brief The name to ask Hyprland for: the first free HERMES-HEADLESS-N, or
+   *        empty to let Hyprland pick one.
+   *
+   * Hyprland before 0.42 gets no name. 0.41 takes one, but then keeps the
+   * Wayland output of a removed monitor, and the next client that binds it
+   * crashes 0.41.0 and 0.41.1.
+   *
+   * Not HERMES-N, which is what Hermes calls a Hermes-KMS display.
+   *
+   * @param version Hyprland's reply to `j/version`.
+   * @param taken The outputs Hyprland lists now.
+   */
+  std::string hyprlandHeadlessName(const std::string &version, const std::set<std::string> &taken);
+
+  /**
    * @brief Classify the compositor of the running session.
    *
    * Reads XDG_CURRENT_DESKTOP, falls back to XDG_SESSION_DESKTOP, and finally
@@ -622,6 +636,26 @@ namespace VDISPLAY {
    * empty, which is the case that used to reach the generic path unnamed.
    */
   compositor_e sessionCompositor();
+
+  /**
+   * @brief Whether the selected backend can mint a separate output per
+   * simultaneously connected client for the shared host session.
+   *
+   * Two mechanisms qualify: a Hermes-KMS device selected by name, whose
+   * outputs the driver mints itself, and Hyprland, whose selected backend is
+   * its own headless output whatever the configured name says - Hyprland
+   * creates one on request and there is no fixed pool to exhaust, so the
+   * session-scoped path works there with no Hermes-KMS card at all. Asking
+   * for no backend (`none`) disqualifies both, as it does everywhere else.
+   * Isolated sessions are a different question with a different answer (a
+   * DRM session device per client) and do not use this.
+   *
+   * Exposed in this pure form so the selection can be tested without a session.
+   */
+  bool sharedMultiOutputBackendSelected(const std::string &backend_name, compositor_e compositor);
+
+  /** @brief sharedMultiOutputBackendSelected() for the running session. */
+  bool sharedMultiOutputBackendSelected();
 
   /**
    * @brief Build the Mutter ApplyMonitorsConfig payload that drops a connector.
@@ -675,6 +709,26 @@ namespace VDISPLAY {
     uint32_t refresh_mhz,
     std::string &serial,
     std::string &argument
+  );
+
+  /**
+   * @brief The payloads to try, in order, when Mutter refuses the one from
+   *        buildMutterLayoutWithMode().
+   *
+   * First the monitors right of or below the output move with its edge, at a
+   * scale the mode supports. Then the output goes to the right of all others.
+   *
+   * @param refused The payload Mutter refused; it is not offered again.
+   * @param keep_mirror Offer nothing while the output shares a logical monitor.
+   */
+  std::vector<std::string> buildMutterLayoutsAfterRefusal(
+    const std::string &current_state,
+    const std::string &connector,
+    uint32_t width,
+    uint32_t height,
+    uint32_t refresh_mhz,
+    const std::string &refused,
+    bool keep_mirror = false
   );
 
   /**
@@ -1097,6 +1151,12 @@ namespace VDISPLAY {
    */
   bool wakeSleepingMonitor();
 
+  /** With no monitor lit, whether there is one for wakeSleepingMonitor() to wake. */
+  bool canWakeMonitor();
+
+  /** The connected physical outputs that are switched on in the display settings, lit or asleep. */
+  std::set<std::string> enabledPhysicalOutputs(const std::vector<kscreen_output_t> &outputs);
+
   /**
    * Put windows of these classes on the session's virtual output, now and as
    * they appear, until the display is removed. KWin only; elsewhere nothing
@@ -1107,35 +1167,15 @@ namespace VDISPLAY {
   void placeWindowsOnVirtualDisplay(const std::string &displayName, const std::vector<std::string> &windowClasses, const std::vector<std::uint32_t> &gamescopePids = {});
   /** Enable/restore exclusive layout for an EVDI virtual display. */
   bool enableExclusiveVirtualDisplay(const std::string &displayName);
-  void restoreExclusiveVirtualDisplay();
+  /** @return false when the physical outputs could not be turned on again. */
+  bool restoreExclusiveVirtualDisplay();
 
   /**
-   * @brief Get the primary display name.
-   * @return The name of the primary display.
+   * Turn the physical outputs on again now, also after an earlier attempt
+   * failed or while the virtual display is still there.
+   * @return false when they could not be restored.
    */
-  std::string getPrimaryDisplay();
-
-  /**
-   * @brief Set the primary display by name.
-   * @param primaryDeviceName The name of the display to set as primary.
-   * @return true if the primary display was set successfully, false otherwise.
-   */
-  bool setPrimaryDisplay(const char *primaryDeviceName);
-
-  /**
-   * @brief Get the HDR status of a display by name.
-   * @param displayName The name of the display.
-   * @return true if HDR is enabled, false otherwise.
-   */
-  bool getDisplayHDRByName(const char *displayName);
-
-  /**
-   * @brief Set the HDR status of a display by name.
-   * @param displayName The name of the display.
-   * @param enableAdvancedColor Whether to enable HDR.
-   * @return true if the HDR status was set successfully, false otherwise.
-   */
-  bool setDisplayHDRByName(const char *displayName, bool enableAdvancedColor);
+  bool recoverPhysicalDisplays();
 
   /**
    * @brief Match displays by a given pattern.
@@ -1162,6 +1202,43 @@ namespace VDISPLAY {
    * EVDI display in a Hyprland session cannot be composited onto.
    */
   std::string getHyprlandOutputName(const std::string &displayName);
+
+  /**
+   * @brief Whether a Hyprland monitor currently runs the geometry a client
+   *        asked for.
+   *
+   * Hyprland reports its refresh rate in Hz, rounded by the compositor, while
+   * Hermes carries the requested rate in mHz. Width and height must match
+   * exactly; a refresh difference of half a hertz or less counts as the same
+   * mode so floating-point rounding in a mode does not cause a needless
+   * reconfiguration. A missing rate on either side is ignored.
+   *
+   * Exposed so the comparison can be tested without a running compositor.
+   */
+  bool hyprlandHeadlessModeMatches(
+    int current_width,
+    int current_height,
+    double current_refresh_hz,
+    int requested_width,
+    int requested_height,
+    int requested_refresh_mhz
+  );
+
+  /**
+   * @brief Restore a Hyprland headless output's requested mode after a config
+   *        reload.
+   *
+   * Hyprland discards runtime monitor rules on every config reload, so an
+   * output pinned with hl.monitor() falls back to Hyprland's default 1080p
+   * mode. Capture calls this while reinitialising after a layout change: when
+   * the output is no longer at the mode the client negotiated, it re-pins the
+   * rule and waits briefly for Hyprland to publish the requested geometry.
+   *
+   * @return true when the output already matched or was restored; false when
+   *         this is not a Hyprland headless output, the mode could not be read
+   *         or re-applied, or Hyprland did not settle within the wait.
+   */
+  bool ensureHyprlandOutputMode(const std::string &displayName);
 
   /**
    * @brief Get the DRM card index for an EVDI display.
@@ -1206,6 +1283,12 @@ namespace VDISPLAY {
     void begin_write();
     void end_write();
     void mark_updated();
+    /** The display has another size now and fills another buffer. */
+    void retire();
+
+    bool retired() const {
+      return retired_.load(std::memory_order_acquire);
+    }
 
   private:
     mutable std::mutex mutex_;
@@ -1214,6 +1297,7 @@ namespace VDISPLAY {
     uint32_t width_;
     uint32_t height_;
     std::atomic<uint64_t> frame_number_ {0};
+    std::atomic<bool> retired_ {false};
   };
 
   /** Return the active CPU capture buffer for an EVDI virtual display. */
@@ -1239,6 +1323,7 @@ namespace VDISPLAY {
     uint32_t offset[4] {0, 0, 0, 0};
     int sync_file_fd {-1};
     uint64_t sequence {0};
+    uint64_t commit_ns {0};  ///< When the compositor's commit put the picture on the display, CLOCK_MONOTONIC.
     long long acquire_ns {0};  ///< Time spent in the ACQUIRE_FRAME ioctl only.
 
     void close();  ///< Close all owned fds (dma_buf_fd[] and sync_file_fd).
@@ -1304,9 +1389,10 @@ namespace VDISPLAY {
    * timeout_ms for the compositor. Never substitute the requested mode for an
    * unready scanout. A zero timeout performs a single query. On failure dimensions
    * are cleared and errno distinguishes EAGAIN (not ready), ETIMEDOUT, and driver
-   * errors such as EACCES (unauthorized capture).
+   * errors such as EACCES (unauthorized capture). @p refresh_hz gets the active
+   * mode's rate, or 0.
    */
-  bool hermesKmsCaptureSize(int render_fd, int &width, int &height, uint32_t timeout_ms = 0);
+  bool hermesKmsCaptureSize(int render_fd, int &width, int &height, uint32_t timeout_ms = 0, int *refresh_hz = nullptr);
 
   /**
    * Acquire the current scanout frame as DMA-BUFs. Blocks up to @p timeout_ms
@@ -1317,6 +1403,9 @@ namespace VDISPLAY {
   // Query one coherent initial frame/colour snapshot without exporting fds.
   // A legacy driver returns unknown colour state; never infer HDR from fourcc.
   bool hermesKmsCaptureColor(int render_fd, hermes_kms::color_t &color, uint32_t &fourcc);
+
+  /** The fastest refresh rate (in Hz) a new virtual display can have, or 0 for no known limit. */
+  uint32_t maxRefreshHz();
 
   /** Whether the driver behind a capture descriptor reports frame colour (UAPI 14). */
   bool hermesKmsReportsFrameColor(int render_fd);

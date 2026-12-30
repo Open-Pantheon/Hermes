@@ -104,7 +104,7 @@ namespace nvhttp {
     }
   }  // namespace
 
-  nlohmann::json describe_applied_settings(const std::string &app_id, bool virtual_display, int scale_factor, bool hdr) {
+  nlohmann::json describe_applied_settings(const std::string &app_id, const crypto::named_cert_t &client, bool virtual_display, int scale_factor, bool hdr) {
     const auto apps = proc::proc.get_apps();
     const auto app = std::find_if(apps.begin(), apps.end(), [&](const proc::ctx_t &candidate) {
       return candidate.id == app_id;
@@ -132,6 +132,13 @@ namespace nvhttp {
       display_source = "isolated_session";
     }
     const auto scale = proc::decide_scale_factor(*app, probe, config::video.default_scale_factor);
+    std::string on_disconnect = proc::on_disconnect(*app, client);
+    // Of the sessions with a display of their own, only the Plasma desktop takes another mode.
+    const bool fixed_mode = route == proc::session_route_e::isolated_application ||
+                            (route == proc::session_route_e::isolated_desktop && config::video.hermes_kms_session_compositor != "plasma");
+    if (fixed_mode && on_disconnect == "keeps_app") {
+      on_disconnect = "disturbs_app";
+    }
 
     return {
       {"virtual_display", {
@@ -149,6 +156,7 @@ namespace nvhttp {
         {"effective", hdr && app->hdr != "off" && !sdr_desktop},
         {"source", app->hdr == "off" ? "app_forced" : sdr_desktop ? "private_desktop" : "client"},
       }},
+      {"on_disconnect", on_disconnect},
     };
   }
 
@@ -185,6 +193,21 @@ namespace nvhttp {
           // To respond with an error message, a connection must be established
           return 1;
         });
+
+        // A server that asks for client certificates needs a session id context.
+        // Without one, OpenSSL 3 still hands out sessions but ends the connection
+        // of a client that resumes one, instead of doing a full handshake.
+        // A resumed session keeps the certificate of its first handshake, and
+        // accept() runs verify() on every connection, resumed or not.
+        static const unsigned char session_id_context[] = "hermes-nvhttp";
+        SSL_CTX_set_session_id_context(
+          context.native_handle(),
+          session_id_context,
+          sizeof(session_id_context) - 1
+        );
+        // Resume with tickets only. The client keeps those, so this server stores
+        // nothing for a client after its connection ends.
+        SSL_CTX_set_session_cache_mode(context.native_handle(), SSL_SESS_CACHE_OFF);
       }
     }
 
@@ -897,8 +920,10 @@ namespace nvhttp {
     }
     launch_session->launch_mode = "normal";
 
-    launch_session->client_do_cmds = named_cert_p->do_cmds;
-    launch_session->client_undo_cmds = named_cert_p->undo_cmds;
+    if (named_cert_p->allow_client_commands) {
+      launch_session->client_do_cmds = named_cert_p->do_cmds;
+      launch_session->client_undo_cmds = named_cert_p->undo_cmds;
+    }
 
     launch_session->input_only = input_only;
 
@@ -1324,6 +1349,7 @@ namespace nvhttp {
           std::getline(std::cin, pin);
 
           getservercert(new_session, tree, pin);
+          return;
         } else {
 #if defined HERMES_TRAY && HERMES_TRAY >= 1
           system_tray::update_tray_require_pin();
@@ -1887,11 +1913,14 @@ namespace nvhttp {
     }
   }
 
-  static void write_webtransport_media_offer(pt::ptree &tree, const std::shared_ptr<webtransport::media_offer_t> &offer) {
-    if (offer) {
+  static void write_webtransport_media_offer(pt::ptree &tree, const rtsp_stream::launch_session_t &session) {
+    if (const auto &offer = session.media_offer) {
       if (offer->browser_certificate_sha256().empty()) {
         tree.put("root.hestiaWebTransportPort", offer->port());
         tree.put("root.hestiaWebTransportTicket", offer->ticket());
+        // Hestia may pause the GameStream copy. It has to know how far apart
+        // pictures can be, or a still screen looks like a dead route.
+        tree.put("root.hestiaWebTransportPause", std::chrono::ceil<std::chrono::milliseconds>(video::longest_frame_gap(session.fps)).count());
       } else {
         tree.put("root.hestiaBrowserWebTransportPort", offer->port());
         tree.put("root.hestiaBrowserWebTransportTicket", offer->ticket());
@@ -1904,7 +1933,59 @@ namespace nvhttp {
   }
 #endif
 
+  /// Whether this client of the shared app gets a virtual display of its own.
+  static bool gets_own_display(const rtsp_stream::launch_session_t &launch_session) {
+    return VDISPLAY::sharedMultiOutputBackendSelected() &&
+           config::video.hermes_kms_multi_output &&
+           // Hermes makes no displays there; every client gets Gamescope's.
+           platf::detect_session_environment().kind != platf::session_environment_e::gamescope_session &&
+           (proc::proc.virtual_display || launch_session.virtual_display || config::video.headless_mode);
+  }
+
+  /**
+   * Sets the running app's virtual display up for a client that comes back to
+   * it alone. Returns what to tell the client if it can't stream.
+   *
+   * The app keeps its display, but every client brings its own mode. Without
+   * this, the first client's geometry outlives it: A streams at 1440p and
+   * disconnects, B comes back to the same app at 1080p and gets A's mode.
+   */
+  static std::string follow_client_on_shared_display(const rtsp_stream::launch_session_t &launch_session) {
+    if (launch_session.width > 0 && launch_session.height > 0) {
+      // The scale and the doubled refresh rate that a launch applies belong to
+      // the display's mode. They are not in launch_session: a display for this
+      // client alone is scaled from it.
+      const auto display_mode = proc::proc.resumed_display_mode(launch_session);
+      // No activateVirtualDisplayOutput() here, unlike in process.cpp: the
+      // running app still owns its virtual display, so the output was activated
+      // at launch and is kept alive by the session. The deadline is shorter than
+      // the default because this runs inside the request handler and clients
+      // time out on long stalls; on failure the stream simply keeps the
+      // display's active mode.
+      const int change_result = VDISPLAY::changeDisplaySettings(
+        proc::proc.display_name.c_str(),
+        display_mode.width,
+        display_mode.height,
+        display_mode.fps,
+        1500
+      );
+      if (change_result != 0) {
+        // Capture re-reads the active scanout geometry on init, so the
+        // encoders below follow the display's real mode, not the request.
+        BOOST_LOG(warning) << "Virtual display did not reach "sv
+                           << display_mode.width << 'x' << display_mode.height
+                           << "; streaming the display's active mode instead."sv;
+      }
+    }
+
+    if (!VDISPLAY::configureVirtualDisplayHdr(proc::proc.display_name, launch_session.enable_hdr, launch_session.screen_luminance)) {
+      return "The virtual display could not apply the requested HDR/SDR mode.";
+    }
+    return {};
+  }
+
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+    const auto app_launch = proc::proc.current_launch();
     std::lock_guard encoder_launch_lock {encoder_launch_mutex};
     print_req<SunshineHTTPS>(request);
 
@@ -1925,8 +2006,6 @@ namespace nvhttp {
     auto named_cert_p = get_verified_cert(request);
     const bool isolated_sessions = experimental_isolated_sessions_enabled();
 
-    const auto host_current_appid = proc::proc.running();
-    const auto host_current_app_uuid = proc::proc.get_running_app_uuid();
     const auto isolated_current_appid = isolated_sessions ?
                                           proc::proc.running_for_client(named_cert_p->uuid) :
                                           0;
@@ -1938,9 +2017,9 @@ namespace nvhttp {
       config::input.enable_input_only_mode &&
       (appid == proc::input_only_app_id || appuuid_str == REMOTE_INPUT_UUID);
 
+    const auto apps = proc::proc.get_apps();
     const proc::ctx_t *requested_app = nullptr;
     if (!is_input_only && (appid > 0 || !appuuid_str.empty())) {
-      const auto &apps = proc::proc.get_apps();
       const auto app_iter = std::find_if(
         apps.begin(),
         apps.end(),
@@ -1971,6 +2050,17 @@ namespace nvhttp {
           config::video.isolation_method
         ) != proc::session_route_e::shared;
     }
+
+    const bool terminate_requested =
+      !is_input_only &&
+      ((config::input.enable_input_only_mode && appid == proc::terminate_app_id) || appuuid_str == TERMINATE_APP_UUID);
+
+    // The app before this one may still be closing, on another thread. Its
+    // cleanup takes the display and runs commands, so let it finish first.
+    // Terminate has a wait of its own.
+    const bool host_settled = permission_isolated || terminate_requested || proc::proc.wait_until_settled(10s);
+    auto host_current_appid = proc::proc.running();
+    auto host_current_app_uuid = proc::proc.get_running_app_uuid();
 
     const auto permission_current_appid =
       permission_isolated ? isolated_current_appid : host_current_appid;
@@ -2012,41 +2102,48 @@ namespace nvhttp {
       return;
     }
 
-    if (!is_input_only) {
-      // Special handling for the "terminate" app
-      if (
-        (config::input.enable_input_only_mode && appid == proc::terminate_app_id)
-        || appuuid_str == TERMINATE_APP_UUID
-      ) {
-        const auto stream_route =
-          rtsp_stream::session_is_isolated(named_cert_p->uuid);
-        const bool terminate_isolated =
-          stream_route.value_or(
-            isolated_sessions &&
-            proc::proc.isolated_client_present(named_cert_p->uuid)
-          );
+    // Special handling for the "terminate" app
+    if (terminate_requested) {
+      const auto stream_route =
+        rtsp_stream::session_is_isolated(named_cert_p->uuid);
+      const bool terminate_isolated =
+        stream_route.value_or(
+          isolated_sessions &&
+          proc::proc.isolated_client_present(named_cert_p->uuid)
+        );
 
-        rtsp_stream::cancel_pending_launch(named_cert_p->uuid);
-        BOOST_LOG(info) << "Client " << named_cert_p->name << " launched Terminate" << (terminate_isolated ? " for its isolated session." : ".");
-        if (terminate_isolated) {
-          rtsp_stream::terminate_session(named_cert_p->uuid);
-          proc::proc.terminate_isolated_client(named_cert_p->uuid);
-        } else {
-          proc::proc.terminate();
-        }
-
+      rtsp_stream::cancel_pending_launch(named_cert_p->uuid);
+      BOOST_LOG(info) << "Client " << named_cert_p->name << " launched Terminate" << (terminate_isolated ? " for its isolated session." : ".");
+      if (terminate_isolated) {
+        rtsp_stream::terminate_session(named_cert_p->uuid);
+        proc::proc.terminate_isolated_client(named_cert_p->uuid);
+      } else if (!proc::proc.terminate_launch(app_launch)) {
+        // Only the app from before this request waited, not a later one.
         tree.put("root.resume", 0);
-        tree.put("root.<xmlattr>.status_code", 410);
-        tree.put("root.<xmlattr>.status_message", "App terminated.");
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "The app is still starting on this host. Please try again.");
 
         return;
       }
 
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 410);
+      tree.put("root.<xmlattr>.status_message", "App terminated.");
+
+      return;
     }
 
     if (rtsp_stream::launch_session_pending()) {
       tree.put("root.<xmlattr>.status_code", 503);
       tree.put("root.<xmlattr>.status_message", "Another client is still completing its RTSP handshake. Please retry.");
+      tree.put("root.gamesession", 0);
+      return;
+    }
+    if (!host_settled) {
+      // Answered before the prepared session is used up, so a retry still has it.
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another app is still starting or closing on this host. Please try again.");
       tree.put("root.gamesession", 0);
       return;
     }
@@ -2057,18 +2154,10 @@ namespace nvhttp {
     launch_session->game_hdr_mapping = requested_app && requested_app->game_hdr_mapping;
     const auto hestia_prepare = !is_input_only ? take_hestia_session_prepare(named_cert_p->uuid) : std::nullopt;
     if (hestia_prepare) {
-      launch_session->width = hestia_prepare->width;
-      launch_session->height = hestia_prepare->height;
-      launch_session->fps = hestia_prepare->fps * 1000;
-      launch_session->enable_hdr = hestia_prepare->hdr;
-      launch_session->virtual_display = hestia_prepare->virtual_display;
-      launch_session->client_virtual_display = hestia_prepare->virtual_display;
-      launch_session->scale_factor = hestia_prepare->scale_factor;
-      launch_session->client_scale_factor = static_cast<int>(hestia_prepare->scale_factor);
-      launch_session->launch_mode = hestia_prepare->launch_mode;
+      apply_hestia_session_prepare(*launch_session, *hestia_prepare, *named_cert_p);
       BOOST_LOG(info) << "[HestiaAPI] applying prepared session for client " << named_cert_p->uuid
                       << ": " << launch_session->width << 'x' << launch_session->height
-                      << '@' << hestia_prepare->fps << "Hz virtual_display=" << launch_session->virtual_display
+                      << '@' << launch_session->fps / 1000 << "Hz virtual_display=" << launch_session->virtual_display
                       << " launch_mode=" << launch_session->launch_mode;
     }
     if (requested_app) {
@@ -2114,10 +2203,27 @@ namespace nvhttp {
     const bool isolated_launch =
       session_route != proc::session_route_e::shared;
 
+    if (!isolated_launch && permission_isolated && proc::proc.wait_until_settled(10s)) {
+      // Only known to be shared now, so there was no wait above.
+      host_current_appid = proc::proc.running();
+      host_current_app_uuid = proc::proc.get_running_app_uuid();
+    }
+
     const auto current_appid =
       isolated_launch ? isolated_current_appid : host_current_appid;
     const auto &current_app_uuid =
       isolated_launch ? isolated_current_app_uuid : host_current_app_uuid;
+
+    if (!isolated_launch && !proc::proc.wait_until_settled(0s)) {
+      if (hestia_prepare) {
+        store_hestia_session_prepare(named_cert_p->uuid, *hestia_prepare);  // For the retry.
+      }
+      tree.put("root.resume", 0);
+      tree.put("root.<xmlattr>.status_code", 503);
+      tree.put("root.<xmlattr>.status_message", "Another app is still starting or closing on this host. Please try again.");
+      tree.put("root.gamesession", 0);
+      return;
+    }
 
     if (
       !is_input_only
@@ -2167,7 +2273,6 @@ namespace nvhttp {
       }
     } else if (appid > 0 || !appuuid_str.empty()) {
       if (isolated_launch) {
-        const auto &apps = proc::proc.get_apps();
         const auto app_iter = std::find_if(
           apps.begin(),
           apps.end(),
@@ -2230,10 +2335,17 @@ namespace nvhttp {
 
             return;
           }
+        } else if (no_active_sessions && !gets_own_display(*launch_session) && !proc::proc.display_name.empty()) {
+          // The frame that is captured and encoded below checks the new mode.
+          if (const auto problem = follow_client_on_shared_display(*launch_session); !problem.empty()) {
+            tree.put("root.<xmlattr>.status_code", 503);
+            tree.put("root.<xmlattr>.status_message", problem);
+            tree.put("root.gamesession", 0);
+            return;
+          }
         }
       } else {
-        const auto& apps = proc::proc.get_apps();
-        auto app_iter = std::find_if(apps.begin(), apps.end(), [&appid_str, &appuuid_str](const auto _app) {
+        auto app_iter = std::find_if(apps.begin(), apps.end(), [&appid_str, &appuuid_str](const auto &_app) {
           return _app.id == appid_str || _app.uuid == appuuid_str;
         });
 
@@ -2276,13 +2388,11 @@ namespace nvhttp {
 
     if (!is_input_only &&
         !isolated_launch &&
-        config::video.virtual_display_backend == "hermes_kms" &&
-        config::video.hermes_kms_multi_output &&
-        (proc::proc.virtual_display || launch_session->virtual_display || config::video.headless_mode) &&
+        gets_own_display(*launch_session) &&
         !launch_session->session_scoped_virtual_display) {
       if (const int result = proc::proc.prepare_session_virtual_display(launch_session); result != 0) {
         tree.put("root.<xmlattr>.status_code", result);
-        tree.put("root.<xmlattr>.status_message", "No independent Hermes-KMS output is available for this client.");
+        tree.put("root.<xmlattr>.status_message", "No separate virtual display is available for this client.");
         tree.put("root.gamesession", 0);
         return;
       }
@@ -2301,8 +2411,8 @@ namespace nvhttp {
       stream.dynamicRange = launch_session->enable_hdr ? 1 : 0;
       stream.framerate = launch_session->fps / 1000;
       if (hestia_prepare) {
-        stream.width = hestia_prepare->width;
-        stream.height = hestia_prepare->height;
+        stream.width = launch_session->width;
+        stream.height = launch_session->height;
       }
       std::string failure;
       const auto readiness = check_preferred_capture(stream, named_cert_p->uuid, launch_session->prefer_vulkan_video, failure);
@@ -2321,8 +2431,7 @@ namespace nvhttp {
                 launch_session->isolated_runtime_owner_id ? launch_session->isolated_runtime_owner_id : launch_session->id
               );
             } else {
-              proc::proc.terminate();
-              display_device::revert_configuration();
+              proc::proc.quit_launch(launch_session->app_launch);
             }
           }
           // An output prepared above for this launch alone has no stream to release it.
@@ -2360,7 +2469,7 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
 #ifdef HERMES_BUILD_WEBTRANSPORT
-    write_webtransport_media_offer(tree, launch_session->media_offer);
+    write_webtransport_media_offer(tree, *launch_session);
 #endif
     tree.put(
       "root.sessionUrl0",
@@ -2411,13 +2520,17 @@ namespace nvhttp {
       return;
     }
 
+    // This also cleans up streams that have ended. A client that comes back at
+    // once would otherwise find its own last stream still listed.
+    const bool no_active_sessions {rtsp_stream::session_count() == 0};
     const auto isolated_current_appid = isolated_sessions_enabled ?
                                           proc::proc.running_for_client(named_cert_p->uuid) :
                                           0;
     const bool isolated_resume = isolated_current_appid > 0;
+    // An app that is closing is nothing to resume.
     const auto current_appid = isolated_resume ?
                                  isolated_current_appid :
-                                 proc::proc.running();
+                                 (proc::proc.wait_until_settled(0s) ? proc::proc.running() : 0);
 
     if (isolated_resume && rtsp_stream::find_session(named_cert_p->uuid)) {
       tree.put("root.resume", 0);
@@ -2448,18 +2561,28 @@ namespace nvhttp {
     // Newer Moonlight clients send localAudioPlayMode on /resume too,
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
-    const bool no_active_sessions {rtsp_stream::session_count() == 0};
     const bool no_active_shared_sessions {rtsp_stream::shared_session_count() == 0};
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
+    if (!launch_session->client_scale_factor) {
+      launch_session->client_scale_factor = prepared_scale_factor(named_cert_p->uuid);
+    }
     launch_session->paired_client = request_client(request->userp);
     const auto &apps = proc::proc.get_apps();
     const auto current_app = std::ranges::find(apps, std::to_string(current_appid), &proc::ctx_t::id);
     launch_session->dolby_vision_game = current_app != apps.end() && current_app->dolby_vision_game;
     launch_session->game_hdr_mapping = current_app != apps.end() && current_app->game_hdr_mapping;
     if (!isolated_resume && current_app != apps.end()) {
+      // The client's and the app's choice count as they do for a launch.
+      // Otherwise a client whose app runs on the monitor could get an empty
+      // virtual display of its own. The app's default is not asked: the app
+      // already has its place.
+      launch_session->client_virtual_display = prepared_virtual_display(named_cert_p->uuid);
+      if (launch_session->client_virtual_display || current_app->force_virtual_display) {
+        launch_session->virtual_display = proc::launch_requests_virtual_display(*current_app, *launch_session, config::video.headless_mode);
+      }
       proc::apply_hdr_setting(*current_app, *launch_session);
     }
 
@@ -2480,7 +2603,11 @@ namespace nvhttp {
       launch_session->input_only = true;
     }
 
-    if (!isolated_resume && no_active_shared_sessions && !proc::proc.virtual_display) {
+    // A client that gets a display of its own is checked on that one, below.
+    // Before it exists, there may be no lit display to check.
+    const bool own_display = !isolated_resume && gets_own_display(*launch_session);
+
+    if (!own_display && !isolated_resume && no_active_shared_sessions && !proc::proc.virtual_display) {
       // We want to prepare display only if there are no active sessions
       // and the current session isn't virtual display at the moment.
       // This should be done before probing encoders as it could change the active displays.
@@ -2498,43 +2625,11 @@ namespace nvhttp {
         return;
       }
     }
-    else if (!isolated_resume && no_active_shared_sessions && proc::proc.virtual_display && !proc::proc.display_name.empty()) {
-      // A resumed app keeps its virtual display, but every client brings its
-      // own mode. Without this, the first client's geometry outlives it: A
-      // streams at 1440p and disconnects, B resumes the same app at 1080p and
-      // gets A's mode.
-      int target_fps = launch_session->fps ? launch_session->fps : 60000;
-      if (target_fps < 1000) {
-        target_fps *= 1000;
-      }
-      if (launch_session->width > 0 && launch_session->height > 0) {
-        // No activateVirtualDisplayOutput() here, unlike the launch path in
-        // process.cpp: reaching this branch requires a running app that still
-        // owns its virtual display, so the output was activated at launch and
-        // is kept alive by the session. Only the mode may differ for the new
-        // client. The deadline is shorter than the default because this runs
-        // synchronously inside the /resume handler and clients time out on long
-        // stalls; on failure the stream simply keeps the display's active mode.
-        const int change_result = VDISPLAY::changeDisplaySettings(
-          proc::proc.display_name.c_str(),
-          launch_session->width,
-          launch_session->height,
-          target_fps,
-          1500
-        );
-        if (change_result != 0) {
-          // Capture re-reads the active scanout geometry on init, so the
-          // encoders below follow the display's real mode, not the request.
-          BOOST_LOG(warning) << "Virtual display did not reach "sv
-                             << launch_session->width << 'x' << launch_session->height
-                             << "; streaming the display's active mode instead."sv;
-        }
-      }
-
-      if (!VDISPLAY::configureVirtualDisplayHdr(proc::proc.display_name, launch_session->enable_hdr, launch_session->screen_luminance)) {
+    else if (!own_display && !isolated_resume && no_active_shared_sessions && proc::proc.virtual_display && !proc::proc.display_name.empty()) {
+      if (const auto problem = follow_client_on_shared_display(*launch_session); !problem.empty()) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
-        tree.put("root.<xmlattr>.status_message", "The virtual display could not apply the requested HDR/SDR mode.");
+        tree.put("root.<xmlattr>.status_message", problem);
         return;
       }
 
@@ -2558,14 +2653,19 @@ namespace nvhttp {
       return;
     }
 
-    if (config::video.virtual_display_backend == "hermes_kms" &&
-        !isolated_resume &&
-        config::video.hermes_kms_multi_output &&
-        (proc::proc.virtual_display || launch_session->virtual_display || config::video.headless_mode)) {
+    if (own_display) {
       if (const int result = proc::proc.prepare_session_virtual_display(launch_session); result != 0) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", result);
-        tree.put("root.<xmlattr>.status_message", "No independent Hermes-KMS output is available for this client.");
+        tree.put("root.<xmlattr>.status_message", "No separate virtual display is available for this client.");
+        return;
+      }
+      if (rtsp_stream::session_count() == 0 &&
+          !proc::encoder_works_on_display(launch_session->display_name, launch_session->prefer_vulkan_video)) {
+        VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding on this client's virtual display.");
         return;
       }
     }
@@ -2625,7 +2725,7 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
 #ifdef HERMES_BUILD_WEBTRANSPORT
-    write_webtransport_media_offer(tree, launch_session->media_offer);
+    write_webtransport_media_offer(tree, *launch_session);
 #endif
     tree.put(
       "root.sessionUrl0",
@@ -2636,6 +2736,8 @@ namespace nvhttp {
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
+    // Resumed with it; the next launch brings its own.
+    clear_hestia_session_prepare(named_cert_p->uuid);
     tree.put("root.resume", 1);
     if (launch_session->strict_gpu_only) {
       tree.put("root.strictGpuOnly", 1);
@@ -2672,6 +2774,7 @@ namespace nvhttp {
     tree.put("root.cancel", 1);
     tree.put("root.<xmlattr>.status_code", 200);
 
+    const auto app_launch = proc::proc.current_launch();
     const auto stream_route =
       rtsp_stream::session_is_isolated(named_cert_p->uuid);
     const bool cancel_isolated =
@@ -2686,12 +2789,12 @@ namespace nvhttp {
       rtsp_stream::terminate_session(named_cert_p->uuid);
       proc::proc.terminate_isolated_client(named_cert_p->uuid);
     } else {
-      rtsp_stream::terminate_shared_sessions();
-      if (proc::proc.running() > 0) {
-        proc::proc.terminate();
-      }
       // Shared-host display state does not belong to isolated runtimes.
-      display_device::revert_configuration();
+      if (!proc::proc.quit_launch(app_launch, rtsp_stream::terminate_shared_sessions)) {
+        tree.put("root.cancel", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "The app is still starting on this host. Please try again.");
+      }
     }
   }
 
@@ -2883,6 +2986,21 @@ namespace nvhttp {
     };
   }
 
+  void apply_hestia_session_prepare(rtsp_stream::launch_session_t &session, const hestia_session_prepare_t &prepare, const crypto::named_cert_t &client) {
+    // The device's Display Mode Override is already in the session.
+    if (client.display_mode.empty()) {
+      session.width = prepare.width;
+      session.height = prepare.height;
+      session.fps = prepare.fps * 1000;
+    }
+    session.enable_hdr = prepare.hdr;
+    session.virtual_display = prepare.virtual_display;
+    session.client_virtual_display = prepare.virtual_display;
+    session.scale_factor = prepare.scale_factor;
+    session.client_scale_factor = static_cast<int>(prepare.scale_factor);
+    session.launch_mode = prepare.launch_mode;
+  }
+
   std::optional<hestia_session_prepare_t> take_hestia_session_prepare(const std::string &client_uuid) {
     std::lock_guard lock(pending_hestia_session_prepares_mutex);
     const auto it = pending_hestia_session_prepares.find(client_uuid);
@@ -2898,6 +3016,24 @@ namespace nvhttp {
     auto prepare = std::move(it->second.prepare);
     pending_hestia_session_prepares.erase(it);
     return prepare;
+  }
+
+  std::optional<int> prepared_scale_factor(const std::string &client_uuid) {
+    std::lock_guard lock(pending_hestia_session_prepares_mutex);
+    const auto it = pending_hestia_session_prepares.find(client_uuid);
+    if (it == pending_hestia_session_prepares.end() || it->second.expires_at < std::chrono::steady_clock::now()) {
+      return std::nullopt;
+    }
+    return static_cast<int>(it->second.prepare.scale_factor);
+  }
+
+  std::optional<bool> prepared_virtual_display(const std::string &client_uuid) {
+    std::lock_guard lock(pending_hestia_session_prepares_mutex);
+    const auto it = pending_hestia_session_prepares.find(client_uuid);
+    if (it == pending_hestia_session_prepares.end() || it->second.expires_at < std::chrono::steady_clock::now()) {
+      return std::nullopt;
+    }
+    return it->second.prepare.virtual_display;
   }
 
   void clear_hestia_session_prepare(const std::string &client_uuid) {
@@ -3064,6 +3200,9 @@ namespace nvhttp {
     while (!shutdown_event->view(30s)) {
       retry_pending_state_save();
 #ifdef HERMES_BUILD_WEBTRANSPORT
+      if (webtransport_listener.refresh()) {
+        BOOST_LOG(info) << "Hestia WebTransport status listening on UDP " << webtransport_listener.port();
+      }
       browser_listener.refresh();
 #endif
     }

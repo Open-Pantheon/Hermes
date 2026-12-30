@@ -8,9 +8,13 @@ import DashboardClients from './DashboardClients.vue'
 import HostResources from './HostResources.vue'
 import { formatDuration, useDashboard } from './dashboard'
 import AnnouncementFeed from './AnnouncementFeed.vue'
+import UpdateNotice from './UpdateNotice.vue'
 import HermesVersion, { type GithubRelease } from './hermes_version'
 import type { ConfigurationResponse } from './config-types'
 import { hostWarnings as computeHostWarnings } from './hostWarnings'
+import { configFlagEnabled } from './configValues'
+import { fetchDeviceAccess } from './portForwarding'
+import type { DeviceAccess } from './portForwarding'
 import { hermesWebsite } from './links'
 const hermesApi = "https://api.github.com/repos/Open-Pantheon/Hermes";
 async function fetchJson<T>(url: string): Promise<T> {
@@ -33,7 +37,8 @@ export default defineComponent({
     StreamBandwidthCard,
     DashboardClients,
     HostResources,
-    AnnouncementFeed
+    AnnouncementFeed,
+    UpdateNotice
   },
   setup() {
     return { ...useDashboard(), formatDuration }
@@ -42,6 +47,7 @@ export default defineComponent({
     return {
       hermesWebsite,
       config: null as ConfigurationResponse | null,
+      deviceAccess: null as DeviceAccess | null,
       version: null as HermesVersion | null,
       stableVersion: null as HermesVersion | null,
       nightlyVersion: null as HermesVersion | null,
@@ -84,6 +90,7 @@ export default defineComponent({
         if (!config || typeof config.platform !== 'string') {
           throw new Error('Invalid configuration response');
         }
+        this.deviceAccess = configFlagEnabled(config.upnp) ? await fetchDeviceAccess() : null;
         this.config = config;
       } catch (e) {
         this.readinessFailed = true;
@@ -190,7 +197,7 @@ export default defineComponent({
       // The body lives in ./hostWarnings so it can be tested without a
       // browser: it feeds the root render, and a value it could not cope
       // with used to blank the whole page rather than drop one banner.
-      return computeHostWarnings(this.config);
+      return computeHostWarnings(this.config, this.deviceAccess);
     },
     readinessResult(): 'ready' | 'warning' | 'error' {
       if (this.readinessFailed || this.hasStartupErrors || this.hostWarnings.some(warning => warning.level === 'danger')) {
@@ -269,32 +276,8 @@ export default defineComponent({
              v-if="!updateLoading && !updateError && !stableBuildAvailable && !nightlyBuildAvailable && !buildVersionIsDirty">
           {{ $t('index.version_latest') }}
         </div>
-        <div class="alert alert-warning" v-if="nightlyBuildAvailable && nightlyVersion?.release">
-          <div class="d-flex justify-content-between align-items-center gap-3">
-            <div>
-              <p class="mb-1">{{ $t('index.new_nightly') }}</p>
-              <strong>{{ nightlyVersion.release.name }}</strong>
-            </div>
-            <a class="btn btn-success m-1"
-               :href="nightlyVersion.release.html_url"
-               target="_blank"
-               rel="noopener noreferrer">{{ $t('index.download') }}</a>
-          </div>
-          <pre class="text-wrap mt-2 mb-0">{{ nightlyVersion.release.body }}</pre>
-        </div>
-        <div class="alert alert-warning" v-if="stableBuildAvailable && !nightlyBuildAvailable && stableVersion?.release">
-          <div class="d-flex justify-content-between align-items-center gap-3">
-            <div>
-              <p class="mb-1">{{ $t('index.new_stable') }}</p>
-              <strong>{{ stableVersion.release.name }}</strong>
-            </div>
-            <a class="btn btn-success m-1"
-               :href="stableVersion.release.html_url"
-               target="_blank"
-               rel="noopener noreferrer">{{ $t('index.download') }}</a>
-          </div>
-          <pre class="text-wrap mt-2 mb-0">{{ stableVersion.release.body }}</pre>
-        </div>
+        <UpdateNotice v-if="nightlyBuildAvailable && nightlyVersion?.release" :release="nightlyVersion.release" nightly />
+        <UpdateNotice v-else-if="stableBuildAvailable && stableVersion?.release" :release="stableVersion.release" :nightly="false" />
       </section>
       <section class="portal-panel" aria-labelledby="readiness-heading">
         <div class="portal-status-heading">

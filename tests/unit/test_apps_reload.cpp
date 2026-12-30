@@ -48,20 +48,38 @@ TEST_F(AppsReload, AFailedLoadDoesNotRewriteTheFile) {
   EXPECT_EQ(read(), bad_entry);
 }
 
+TEST_F(AppsReload, AConvertedListReplacesTheOldFileOnlyWhenComplete) {
+  const std::string old_format = R"({"version": 6, "env": {}, "apps": []})";
+  write(old_format);
+  // A second name of the old file shows whether that was written to.
+  const auto old_file = fs::path {file}.concat(".old");
+  fs::remove(old_file);
+  fs::create_hard_link(file, old_file);
+
+  EXPECT_TRUE(proc::parse(file.string(), false));
+
+  std::ifstream in {old_file};
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char> {in}, {}), old_format);
+  fs::remove(old_file);
+  EXPECT_NE(read().find("\"version\": 7"), std::string::npos);
+}
+
 TEST_F(AppsReload, UnreadableJsonOnReloadReturnsNothing) {
   write("{ not json");
   EXPECT_FALSE(proc::parse(file.string(), false));
 }
 
 TEST_F(AppsReload, AtStartupAFailedLoadStillGivesTheFallbackDesktop) {
-  write(bad_entry);
-  const auto loaded = proc::parse(file.string(), true);
-  ASSERT_TRUE(loaded);
-  bool has_fallback = false;
-  for (const auto &app : loaded->get_apps()) {
-    has_fallback |= app.name == "Desktop (fallback)";
+  for (const std::string &content : {bad_entry, std::string {}, std::string {"{ not json"}}) {
+    write(content);
+    const auto loaded = proc::parse(file.string(), true);
+    ASSERT_TRUE(loaded);
+    int fallbacks = 0;
+    for (const auto &app : loaded->get_apps()) {
+      fallbacks += app.name == "Desktop (fallback)";
+    }
+    EXPECT_EQ(fallbacks, 1) << content;
   }
-  EXPECT_TRUE(has_fallback);
 }
 
 TEST_F(AppsReload, AnEmptyListIsALoadNotAFailure) {

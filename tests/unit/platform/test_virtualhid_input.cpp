@@ -256,6 +256,28 @@ namespace {
     EXPECT_EQ(platf::gamepad::alloc(&raw, {0, 0}, {}, feedback), -1);
   }
 
+  TEST_F(VirtualHidInputTest, ADetachedDesktopKeepsItsGamepadOnlyUntilItStops) {
+    const std::string tag = "hermes-detached-test";
+    platf::gamepad::runtime_for(tag);  // What its first stream does.
+    platf::input_raw_t first {tag, fake_runtime()};
+    platf::input_raw_t second {tag, fake_runtime()};
+    ASSERT_EQ(platf::gamepad::alloc(&first, {0, 0}, {}, feedback), 0);
+    const auto gamepad = first.gamepads[0];
+
+    // The stream ends, and the next one gets the same gamepad.
+    platf::gamepad::release(&first, 0);
+    EXPECT_TRUE(gamepad->adapter->gamepad()->is_open());
+    ASSERT_EQ(platf::gamepad::alloc(&second, {0, 0}, {}, feedback), 0);
+    EXPECT_EQ(second.gamepads[0], gamepad);
+
+    // The desktop stops while that stream still has it.
+    platf::gamepad::forget(tag);
+    EXPECT_TRUE(gamepad->adapter->gamepad()->is_open());
+    platf::gamepad::release(&second, 0);
+    EXPECT_FALSE(gamepad->adapter->gamepad()->is_open());
+    EXPECT_FALSE(second.gamepads[0]);
+  }
+
   TEST_F(VirtualHidInputTest, EveryManualProfileIsExposedWithoutLeavingProbeDevices) {
     platf::input_t input {new platf::input_raw_t("hermes-kms-12", fake_runtime())};
     auto *raw = static_cast<platf::input_raw_t *>(input.get());
@@ -495,6 +517,39 @@ namespace {
       packet.button = number;
       queue(packet, release ? MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 : MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5, permission);
     }
+
+    void move(short x, short y) {
+      NV_REL_MOUSE_MOVE_PACKET packet {};
+      packet.deltaX = util::endian::big(x);
+      packet.deltaY = util::endian::big(y);
+      queue(packet, MOUSE_MOVE_REL_MAGIC_GEN5);
+    }
+
+    void scroll(short amount) {
+      NV_SCROLL_PACKET packet {};
+      packet.scrollAmt1 = packet.scrollAmt2 = util::endian::big(amount);
+      queue(packet, SCROLL_MAGIC_GEN5);
+    }
+
+    void hscroll(short amount) {
+      SS_HSCROLL_PACKET packet {};
+      packet.scrollAmount = util::endian::big(amount);
+      queue(packet, SS_HSCROLL_MAGIC);
+    }
+
+    /// Handle everything queued and list the mouse events it became.
+    std::vector<lvh::MouseEvent> mouse_events() {
+      std::vector<lvh::MouseEvent> events;
+      auto count = raw->mouse->submit_count();
+      while (auto task = task_pool.pop()) {
+        (*task)->run();
+        if (raw->mouse->submit_count() != count) {
+          count = raw->mouse->submit_count();
+          events.push_back(raw->mouse->last_submitted_event());
+        }
+      }
+      return events;
+    }
   };
 
   TEST_F(HeldInputTest, ReleaseHeldLetsGoOfKeysAndButtonsAndTheStreamGoesOn) {
@@ -577,6 +632,80 @@ namespace {
     EXPECT_EQ(raw->mouse->submit_count(), 2U);
     EXPECT_EQ(raw->mouse->last_submitted_event().button, lvh::MouseButton::left);
     EXPECT_FALSE(raw->mouse->last_submitted_event().pressed);
+  }
+
+  TEST_F(HeldInputTest, QueuedMovesAndScrollsAreSentAsOne) {
+    move(5, -7);
+    move(3, -1);
+    move(-1, 2);
+    auto events = mouse_events();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].x, 7);
+    EXPECT_EQ(events[0].y, -6);
+
+    scroll(120);
+    scroll(90);
+    scroll(-30);
+    events = mouse_events();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].kind, lvh::MouseEventKind::vertical_scroll);
+    EXPECT_EQ(events[0].high_resolution_scroll, 180);
+
+    hscroll(-120);
+    hscroll(-30);
+    events = mouse_events();
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].kind, lvh::MouseEventKind::horizontal_scroll);
+    EXPECT_EQ(events[0].high_resolution_scroll, -150);
+  }
+
+  TEST_F(HeldInputTest, ASumBeyond16BitsIsSentInParts) {
+    using move_t = std::pair<short, short>;
+    for (const auto &[first, second] : {
+           std::pair {move_t {32767, 1}, move_t {1, 1}},
+           std::pair {move_t {1, -32768}, move_t {1, -1}},
+           std::pair {move_t {32767, -32768}, move_t {1, -1}},
+         }) {
+      move(first.first, first.second);
+      move(second.first, second.second);
+      const auto events = mouse_events();
+      ASSERT_EQ(events.size(), 2U);
+      EXPECT_EQ(events[0].x, first.first);
+      EXPECT_EQ(events[0].y, first.second);
+      EXPECT_EQ(events[1].x, second.first);
+      EXPECT_EQ(events[1].y, second.second);
+    }
+
+    scroll(32767);
+    scroll(120);
+    auto events = mouse_events();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].high_resolution_scroll, 32767);
+    EXPECT_EQ(events[1].high_resolution_scroll, 120);
+
+    hscroll(-32768);
+    hscroll(-120);
+    events = mouse_events();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].high_resolution_scroll, -32768);
+    EXPECT_EQ(events[1].high_resolution_scroll, -120);
+  }
+
+  TEST_F(HeldInputTest, MovesAreNotMergedPastAButtonOrAScroll) {
+    move(1, 1);
+    move(1, 1);
+    button(BUTTON_RIGHT, false);
+    move(2, 2);
+    move(2, 2);
+    scroll(120);
+    move(3, 3);
+    const auto events = mouse_events();
+    ASSERT_EQ(events.size(), 5U);
+    EXPECT_EQ(events[0].x, 2);
+    EXPECT_EQ(events[1].kind, lvh::MouseEventKind::button);
+    EXPECT_EQ(events[2].x, 4);
+    EXPECT_EQ(events[3].kind, lvh::MouseEventKind::vertical_scroll);
+    EXPECT_EQ(events[4].x, 3);
   }
 
   TEST_F(HeldInputTest, ARevokedPermissionStillLetsHeldInputGo) {

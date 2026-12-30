@@ -30,7 +30,7 @@ systemd. It also runs on
 `sha256sum`. Use the [image-based instructions](#image-based-distributions-bazzite-silverblue-steamos)
 for Bazzite, Silverblue, or SteamOS. You can
 [read the script on GitHub](https://github.com/Open-Pantheon/Hermes/blob/main/scripts/install.sh)
-or [preview the commands](#update-preview-or-inspect) before installing.
+or [preview the commands](#preview-or-inspect) before installing.
 
 ### Other distributions
 
@@ -128,14 +128,11 @@ with the lines the script prints, and try [building from source](building.md).
    enabled pre-login streaming, run `hermes --prelogin status` after reboot
    and test with a paired client while the host is at its login screen.
 
-### Update, preview or inspect
+### Preview or inspect
 
 ```bash
 # Print planned commands without installing packages or adjusting configuration.
 curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --dry-run
-
-# Update Hermes and existing stack components through the stable channel.
-curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --update
 
 # Show the current installer options.
 curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --help
@@ -149,16 +146,64 @@ curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/i
   [distribution that was not tested](#other-distributions). The release Hermes-KMS install prompt defaults
   to yes. Development builds, independent sessions, and pre-login setup
   default to no.
-- Use `--update --dry-run` to preview an update. Update mode considers existing
-  components and can offer to repair a missing DKMS build. If your driver was
-  installed from `main`, rerun the interactive installer and choose its source
-  option to update that driver.
 - Use `--prelogin-access` on an existing pre-login setup to grant the Hermes
   account read access to the existing Hermes-KMS host render node. This is
   a targeted repair for an access warning, separate from setting up pre-login
   streaming from scratch.
 - If GitHub rate-limits release lookups, retry later or provide a `GITHUB_TOKEN`
   or `GH_TOKEN` for your own quota.
+
+## Updating
+
+The dashboard at `https://localhost:47990` says when a new version is out and
+shows the command that installs it. It is the same on Arch, CachyOS, Ubuntu,
+Fedora and the other systems the script supports:
+
+```bash
+# Stable releases
+curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --update
+
+# Nightly builds
+curl -fsSL https://raw.githubusercontent.com/Open-Pantheon/Hermes/main/scripts/install.sh | bash -s -- --update --nightly
+```
+
+Run it in a terminal on the host, as the user who runs Hermes. Over SSH works
+too. The script:
+
+1. Looks for a newer version of Hermes. If there is none, it says that Hermes
+   is up to date. Otherwise it shows the installed and the new version and asks
+   before updating.
+2. Does the same for the parts of the stack that are already installed:
+   Hermes-KMS, Gamescope and EVDI. It does not add new ones, and your settings
+   and paired devices stay. It also offers to install the current Gamescope
+   again if the installed one does not start.
+3. Asks whether to restart Hermes. The default is no, because a restart ends
+   active streams, but the old version keeps running until you do. To restart
+   later:
+
+   ```bash
+   systemctl --user restart hermes
+   ```
+
+The dashboard then shows the new version. It looks for nightly builds only if
+**Nightly Update Notifications** is on in the general settings.
+
+- On Arch and CachyOS, `pacman -Syu` alone does not update Hermes, because the
+  package comes from GitHub and not from a pacman repository.
+- Add `--dry-run` to see what an update would do.
+- Update mode can offer to repair a missing DKMS build. If your driver was
+  installed from `main`, rerun the interactive installer and choose its source
+  option to update that driver.
+- The script updates packages only. If you built Hermes yourself, pull the new
+  sources and build again. For a [container](container.md), run
+  `docker compose build --no-cache` and then `docker compose up -d` in
+  `packaging/container`.
+- The script does not run on Bazzite and other Fedora Atomic images. Download
+  the new `.rpm` from the
+  [releases](https://github.com/Open-Pantheon/Hermes/releases), replace the
+  layered package with
+  `rpm-ostree uninstall hermes --install=./hermes-<version>.fc44.x86_64.rpm`,
+  and reboot.
 
 ## Binaries
 
@@ -311,8 +356,8 @@ A virtual display needs a kernel module, installed separately from Hermes:
   fall back to EVDI on its own when Hermes-KMS is selected but unavailable.
 
 Several features exist only on Hermes-KMS: zero-copy capture on AMD/Intel,
-HDR10 on a virtual display, multi-output, independent sessions and streaming
-before login — see
+HDR10 on a virtual display, multi-output (except on Hyprland), independent
+sessions and streaming before login — see
 [What needs Hermes-KMS](https://github.com/Open-Pantheon/Hermes/blob/e1cbddf53a55578d5d750541219782fa0b29838f/README.md#what-needs-hermes-kms).
 
 The Audio/Video settings tab shows a live diagnostic and a step-by-step install
@@ -546,7 +591,7 @@ systemctl --user enable --now hermes
 
 To run it in the foreground instead — useful when reading the log of a failing
 start — stop the service first, since running two instances is not advised and
-the second one fails to bind its ports:
+the second one ends because Hermes is already running:
 
 ```bash
 systemctl --user stop hermes
@@ -576,7 +621,7 @@ executing Hermes. You may need to add `sleep` between `startx` and `hermes` to a
 be ready.
 
 ```bash
-ssh <user>@<ip_address> 'startx &; export DISPLAY=:0; hermes'
+ssh <user>@<ip_address> 'startx & sleep 5; export DISPLAY=:0; hermes'
 ```
 
 > [!TIP]
@@ -609,9 +654,43 @@ by default. You may replace *localhost* with your internal ip address.
 4. When the client displays a PIN:
 
    - Login to the web ui
-   - Go to "PIN" in the Navbar
-   - Type in your PIN and press Enter, you should get a Success Message
+   - Go to "Device Management" in the Navbar
+   - Your device appears there. Type in the PIN and select **Pair**
    - In your client, select an application from the list
+
+If the client doesn't find the PC, or the connection times out, look at the firewall next.
+
+### Firewall
+Hermes doesn't change the firewall. If this PC runs one, the ports have to be open for your home network. With the
+default [port](configuration.md#port) they are:
+
+| Ports | Protocol | Used for |
+|---|---|---|
+| 47984, 47989, 48010 | TCP | Pairing, app list and starting a stream |
+| 47998 to 48002 | UDP | Video, control, sound, microphone and Hestia's bandwidth test |
+| 5353 | UDP | Finding the PC by itself |
+| 47990 | TCP | Hestia's own functions, such as preparing the session, the clipboard and the bandwidth test. Also the Web UI. Moonlight doesn't need it |
+
+With **ufw**, replace `192.168.1.0/24` with your own home network:
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 47984,47989,47990,48010 proto tcp
+sudo ufw allow from 192.168.1.0/24 to any port 47998:48002,5353 proto udp
+```
+
+These two rules cover IPv4. If your devices connect over IPv6, add the same rules for your home's IPv6 network.
+
+With **firewalld**, this opens the ports in the default zone:
+
+```bash
+sudo firewall-cmd --permanent --add-port={47984,47989,47990,48010}/tcp --add-port=47998-48002/udp --add-service=mdns
+sudo firewall-cmd --reload
+```
+
+Who may open the Web UI is still decided by [origin_web_ui_allowed](configuration.md#origin_web_ui_allowed).
+
+This is the PC's own firewall. You don't need to open anything on the router to stream at home. For streaming from
+elsewhere, see [Streaming from outside your home](configuration.md#streaming-from-outside-your-home).
 
 ### Arguments
 To get a list of available arguments, run the following command.
@@ -665,6 +744,10 @@ before capture. AMD uses VAAPI and NVIDIA uses NVENC. See [Hermes-KMS HDR10](her
   * Enable HDR in Hestia or your compatible client, otherwise the stream will be SDR.
     Hermes converts an HDR monitor to SDR on the GPU with VA-API, NVENC and PyroWave. With software encoding the
     colours look washed out, and Vulkan Video refuses: turn HDR off on the host for those.
+  * On KDE Plasma, the graphics card can finish an HDR monitor's picture after the point where Hermes captures it, so
+    the stream is too dark with highlights that are too bright. Hermes logs a warning and shows a notification when
+    it sees this. To fix it, set the monitor's **Color accuracy** to **Prefer color accuracy** (System Settings >
+    Display & Monitor). Plasma says this can cost performance.
   * A good HDR experience relies on proper HDR display calibration both in the OS and in game. HDR calibration can
     differ significantly between client and host displays.
   * You may also need to tune the brightness slider or HDR calibration options in game to the different HDR brightness

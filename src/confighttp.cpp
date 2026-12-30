@@ -1064,21 +1064,6 @@ namespace confighttp {
   }
 
   /**
-   * @brief Get the clients page.
-   * @param response The HTTP response object.
-   * @param request The HTTP request object.
-   */
-  void getClientsPage(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request, true)) {
-      return;
-    }
-
-    print_req(request);
-
-    send_web_page(response, request, "clients.html");
-  }
-
-  /**
    * @brief Get the configuration page.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -1468,7 +1453,9 @@ namespace confighttp {
       proc::migrate_apps(&fileTree, &inputTree);
 
       // Write the updated file tree back to disk.
-      file_handler::write_file(config::stream.file_apps.c_str(), fileTree.dump(4));
+      if (!file_handler::update_file(config::stream.file_apps, fileTree.dump(4))) {
+        throw std::runtime_error("Couldn't write " + config::stream.file_apps);
+      }
       proc::refresh(config::stream.file_apps);
 
       // Prepare and send the output response.
@@ -1496,9 +1483,10 @@ namespace confighttp {
 
     print_req(request);
 
-    proc::proc.terminate();
+    // Another thread may be closing it already. It counts as closed once that is done.
+    const auto launch = proc::proc.current_launch();
     nlohmann::json output_tree;
-    output_tree["status"] = true;
+    output_tree["status"] = proc::proc.terminate_launch(launch) && proc::proc.wait_until_settled(10s, launch);
     send_response(response, output_tree);
   }
 
@@ -1603,7 +1591,9 @@ namespace confighttp {
       fileTree["apps"] = reordered_apps_list;
 
       // Write the modified fileTree back to the apps configuration file.
-      file_handler::write_file(config::stream.file_apps.c_str(), fileTree.dump(4));
+      if (!file_handler::update_file(config::stream.file_apps, fileTree.dump(4))) {
+        throw std::runtime_error("Couldn't write " + config::stream.file_apps);
+      }
 
       // Notify relevant parts of the system that the apps configuration has changed.
       proc::refresh(config::stream.file_apps);
@@ -1658,7 +1648,9 @@ namespace confighttp {
       }
 
       // Write the updated JSON back to the file.
-      file_handler::write_file(config::stream.file_apps.c_str(), fileTree.dump(4));
+      if (!file_handler::update_file(config::stream.file_apps, fileTree.dump(4))) {
+        throw std::runtime_error("Couldn't write " + config::stream.file_apps);
+      }
       proc::refresh(config::stream.file_apps);
 
       // Prepare and send the response.
@@ -1824,6 +1816,26 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+  /** Stable token naming the session compositor for the Web UI. */
+  static const char *session_compositor_id() {
+    using enum VDISPLAY::compositor_e;
+    switch (VDISPLAY::sessionCompositor()) {
+      case hyprland:
+        return "hyprland";
+      case kwin:
+        return "kwin";
+      case mutter:
+        return "mutter";
+      case wlroots:
+        return "wlroots";
+      case cosmic:
+        return "cosmic";
+      case unknown:
+        break;
+    }
+    return "unknown";
+  }
+
   /**
    * @brief Get the configuration settings.
    * @param response The HTTP response object.
@@ -1833,6 +1845,7 @@ namespace confighttp {
     nlohmann::json output_tree;
     output_tree["status"] = true;
     output_tree["platform"] = "linux";
+    output_tree["sessionCompositor"] = session_compositor_id();
     output_tree["version"] = PROJECT_VERSION;
     output_tree["version_commit"] = PROJECT_VERSION_COMMIT;
     output_tree["vdisplayStatus"] = (int)proc::vDisplayDriverStatus;
@@ -1911,6 +1924,40 @@ namespace confighttp {
     send_response(response, capabilities);
   }
 
+  nlohmann::json webtransport_status_json() {
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    if (config::nvhttp.webtransport_port == 0) {
+      return {{"state", "off"}, {"port", 0}};
+    }
+    const auto [port, failure] = webtransport::listener_state();
+    if (port != 0) {
+      return {{"state", "listening"}, {"port", port}};
+    }
+    using enum webtransport::listener_state_t::reason_e;
+    const auto state = failure == none          ? "starting" :
+                       failure == port_busy     ? "port_busy" :
+                       failure == port_reserved ? "port_reserved" :
+                       failure == identity      ? "identity" :
+                       failure == stopped       ? "stopped" :
+                                                  "failed";
+    return {{"state", state}, {"port", config::nvhttp.webtransport_port}};
+#else
+    return {{"state", "unsupported"}, {"port", 0}};
+#endif
+  }
+
+  /**
+   * @brief Get the state of the WebTransport listener for Hestia.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   */
+  void getWebTransportStatus(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    send_response(response, webtransport_status_json());
+  }
+
   void getHestiaBrowserEndpoint(resp_https_t response, req_https_t request) {
     if (!authenticate(response, request)) {
       return;
@@ -1929,6 +1976,10 @@ namespace confighttp {
 #endif
     send_response(response, endpoint, {{"Cache-Control", "no-store"}});
   }
+
+  /// The highest frame rate a Hestia session can be prepared for. Every
+  /// whole rate up to it is fine: clients ask for their screen's own.
+  constexpr int hestia_max_fps = 600;
 
   nlohmann::json hestia_capabilities_json() {
     nlohmann::json capabilities {
@@ -1979,12 +2030,17 @@ namespace confighttp {
       {"limits", {
         {"max_width", 7680},
         {"max_height", 4320},
-        {"max_fps", 120},
-        {"supported_fps", {30, 40, 45, 60, 90, 120}},
+        {"max_fps", hestia_max_fps},
+        {"supported_fps", nlohmann::json::array()},
         {"supported_codecs", {"h264", "hevc", "av1"}},
       }},
     };
 
+    // One by one: clients look for their rate in this list, and prepare no
+    // session when it is missing.
+    for (int fps = 1; fps <= hestia_max_fps; ++fps) {
+      capabilities["limits"]["supported_fps"].push_back(fps);
+    }
     if (config::video.pyrowave && video::pyrowave_available()) {
       capabilities["limits"]["supported_codecs"].push_back("pyrowave");
     }
@@ -2148,8 +2204,7 @@ namespace confighttp {
     const int requested_height = stream["requested_height"].get<int>();
     const int requested_fps = stream["requested_fps"].get<int>();
     const int scale_factor = stream["scale_factor"].get<int>();
-    static const std::set<int> supported_fps {30, 40, 45, 60, 90, 120};
-    if (requested_width > 7680 || requested_height > 4320 || !supported_fps.contains(requested_fps) || scale_factor > 500) {
+    if (requested_width > 7680 || requested_height > 4320 || requested_fps > hestia_max_fps || scale_factor > 500) {
       error = "Requested stream settings exceed host limits";
       return false;
     }
@@ -2186,7 +2241,9 @@ namespace confighttp {
    * `app_forced` for an app that forces its setting, `app` or
    * `host_default` when the client's value is not used, `headless`, or
    * `isolated_session` for an app that always runs on a display of its own).
-   * It is null when no app has the requested id.
+   * `on_disconnect` says what the end of the stream does to the app
+   * (`ends_app`, `runs_commands`, `disturbs_app` or `keeps_app`). `settings`
+   * is null when no app has the requested id.
    */
   void prepare_hestia_session(resp_https_t response, req_https_t request) {
     if (!authenticate_hestia_client(response, request, crypto::PERM::launch, "session prepare")) {
@@ -2243,6 +2300,7 @@ namespace confighttp {
 
       auto applied = nvhttp::describe_applied_settings(
         app["id"].get<std::string>(),
+        *client,
         virtual_display["enabled"].get<bool>(),
         stream["scale_factor"].get<int>(),
         stream["hdr_mode"] == "hdr"
@@ -2250,6 +2308,9 @@ namespace confighttp {
       bool hdr = stream["hdr_mode"] == "hdr";
       hdr_notice::request_t sdr;
       const auto running = proc::proc.running_app(app["id"].get<std::string>(), client->uuid);
+      if (running && running->terminate_on_pause && applied.is_object()) {
+        applied["on_disconnect"] = "ends_app";  // As it was started.
+      }
       if (hdr && applied.is_object() && !applied["hdr"].value("effective", true)) {
         sdr.app_is_sdr = applied["hdr"].value("source", std::string {}) == "app_forced";
         sdr.sdr_desktop = !sdr.app_is_sdr;
@@ -2273,34 +2334,60 @@ namespace confighttp {
       // With no monitor lit, the launch makes a virtual display on the desktop
       // even when nothing asked for one (see "No monitor is lit on this host"
       // in process.cpp), so the stream is that display.
-      if (!desktop_virtual_display && !isolated && hdr) {
+      const bool keeps_app = applied.is_object() && applied.value("on_disconnect", std::string {}) == "keeps_app";
+      const bool own_display = VDISPLAY::sharedMultiOutputBackendSelected() && config::video.hermes_kms_multi_output;
+      const auto virtual_display_kind = VDISPLAY::sdrVirtualDisplay();
+      // Another mode unplugs an EVDI monitor, and a client's own display is
+      // removed with its stream. Either moves the app's windows.
+      const bool new_mode_disturbs = own_display || virtual_display_kind == VDISPLAY::sdr_display_e::evdi;
+      // A running app stays on the display it has, unless each client gets its own.
+      const bool stays = running && (running->virtual_display || running->isolated || !own_display);
+      // Asking the compositor for its monitors can take a while.
+      if (!desktop_virtual_display && !isolated && (hdr || (keeps_app && new_mode_disturbs && !stays))) {
         const bool monitor_lit = video::display_present();
-        BOOST_LOG(info) << "[HestiaAPI] HDR prepare without a virtual display: a monitor is "sv
-                        << (monitor_lit ? "lit, so the stream is that monitor."sv : "not lit, so the launch makes a virtual display."sv);
+        BOOST_LOG(info) << "[HestiaAPI] Prepare without a virtual display: a monitor is "sv
+                        << (monitor_lit ? "lit, so the stream is that monitor."sv : "not lit, so the launch wakes one or makes a virtual display."sv);
         desktop_virtual_display = !monitor_lit;
+        if (!monitor_lit && VDISPLAY::canWakeMonitor()) {
+          BOOST_LOG(info) << "[HestiaAPI] A monitor is only asleep. The launch wakes it, so the stream is that monitor."sv;
+          desktop_virtual_display = false;
+        }
       }
+      const bool wlr_sdr_capture = config::video.capture == "wlr" && config::video.encoder != "vulkan" && !isolated;
       auto notices = plasma_hdr_notices(
-        desktop_virtual_display, hdr, app["launch_mode"].get<std::string>()
+        desktop_virtual_display, hdr && !wlr_sdr_capture, app["launch_mode"].get<std::string>()
       );
-      if (hdr) {
+      if (hdr || keeps_app) {
         // A running app stays on the display it has, unless each client gets
         // its own. Inside a Gamescope session Hermes makes none.
-        const bool own_display = config::video.virtual_display_backend == "hermes_kms" && config::video.hermes_kms_multi_output;
-        const bool on_virtual_display = running && (running->virtual_display || running->isolated || !own_display) ?
+        const bool on_virtual_display = stays ?
                                           running->virtual_display :
                                           desktop_virtual_display && platf::detect_session_environment().kind != platf::session_environment_e::gamescope_session;
-        if (on_virtual_display) {
-          const auto display = VDISPLAY::sdrVirtualDisplay();
-          sdr.evdi_display = display == VDISPLAY::sdr_display_e::evdi;
-          sdr.hyprland_display = display == VDISPLAY::sdr_display_e::hyprland;
+        if (keeps_app && ((on_virtual_display && new_mode_disturbs) || (running && running->fixed_mode))) {
+          applied["on_disconnect"] = "disturbs_app";
         }
-        hdr = !hdr_notice::stream_is_sdr(sdr);
+        if (hdr && on_virtual_display) {
+          sdr.evdi_display = virtual_display_kind == VDISPLAY::sdr_display_e::evdi;
+          sdr.hyprland_display = virtual_display_kind == VDISPLAY::sdr_display_e::hyprland;
+        }
+        if (hdr) {
+          hdr = !hdr_notice::stream_is_sdr(sdr);
+        }
+      }
+      bool wlr_sdr_notice = false;
+      if (hdr && wlr_sdr_capture) {
+        hdr = false;
+        wlr_sdr_notice = true;
       }
       if (stream["hdr_mode"] == "hdr" && applied.is_object()) {
         applied["hdr"]["effective"] = hdr;
-        applied["hdr"]["source"] = sdr.app_is_sdr ? "app_forced" : sdr.sdr_desktop ? "private_desktop" : hdr ? "client" : sdr.evdi_display || sdr.hyprland_display ? "display_backend" : "isolated_session";
+        applied["hdr"]["source"] = sdr.app_is_sdr ? "app_forced" : sdr.sdr_desktop ? "private_desktop" : hdr ? "client" : (wlr_sdr_notice || sdr.evdi_display || sdr.hyprland_display) ? "display_backend" : "isolated_session";
       }
-      if (const auto notice = hdr_notice::reason(sdr); !notice.empty()) {
+      if (wlr_sdr_notice) {
+        const std::string notice = "The stream is SDR: capture=wlr (wlr-screencopy) captures SDR only on this host.";
+        BOOST_LOG(warning) << "[HestiaAPI] Notice for the client: "sv << notice;
+        notices.push_back(notice);
+      } else if (const auto notice = hdr_notice::reason(sdr); !notice.empty()) {
         BOOST_LOG(info) << "[HestiaAPI] Notice for the client: "sv << notice;
         notices.emplace_back(notice);
       }
@@ -2350,7 +2437,10 @@ namespace confighttp {
 
     const auto client = nvhttp::request_client(request->userp);
     nvhttp::clear_hestia_session_prepare(client->uuid);
-    const bool stopped = nvhttp::find_and_stop_session(client->uuid, true);
+    // A launch whose stream never connected would turn every other launch down
+    // until it times out.
+    const bool cancelled = rtsp_stream::cancel_pending_launch(client->uuid);
+    const bool stopped = nvhttp::find_and_stop_session(client->uuid, true) || cancelled;
     BOOST_LOG(debug) << "[HestiaAPI] session stop requested by client=" << client->uuid
                      << " stopped=" << stopped;
     send_response(response, {{"ok", true}, {"stopped", stopped}});
@@ -2414,15 +2504,22 @@ namespace confighttp {
       }
 
       const std::string restored_output = proc::proc.initial_display;
+      bool restored = false;
       if (proc::proc.running() > 0) {
         proc::proc.terminate();
+        restored = VDISPLAY::recoverPhysicalDisplays();
       } else {
-        VDISPLAY::restoreExclusiveVirtualDisplay();
+        restored = VDISPLAY::recoverPhysicalDisplays();
         // The monitors are coming back, so whatever sink left with them can be
         // waited for and put back as the default. terminate() does this for the
         // branch above.
         audio::release_host_sink();
         display_device::revert_configuration();
+      }
+      if (!restored) {
+        BOOST_LOG(warning) << "[HestiaAPI] display recovery failed: the physical display layout could not be restored.";
+        send_hestia_error(response, SimpleWeb::StatusCode::server_error_internal_server_error, "display_recovery_failed", "Unable to recover the physical display");
+        return;
       }
 
       const nlohmann::json output {
@@ -2773,6 +2870,13 @@ namespace confighttp {
     send_response(response, {{"ok", true}, {"runtime", hestia_runtime_status_json()}, {"preflight", hestia_preflight_json()}, {"dependencies", {{"clipboard", clipboard_status_json()}}}});
   }
 
+  nlohmann::json describe_screen(const std::optional<platf::screen_mode_t> &mode) {
+    if (!mode) {
+      return nullptr;
+    }
+    return {{"width", mode->width}, {"height", mode->height}, {"refresh_hz", mode->refresh_hz}};
+  }
+
   /**
    * What the stream about to start, or running, goes through: the capture,
    * its size and rate, the encoder and its GPU, as the last capture-path
@@ -2780,6 +2884,8 @@ namespace confighttp {
    * served the way they expect. readiness is null before any check, and
    * when the last check was not for this client's launch: with several
    * clients, another's stream says nothing about the one asking.
+   * Its fps is the requested rate. screen is what this client's running
+   * stream captures, which can be another mode than the client asked for.
    */
   void get_hestia_stream_info(resp_https_t response, req_https_t request) {
     if (!authenticate_hestia_client(response, request, crypto::PERM::view, "stream info")) {
@@ -2788,7 +2894,12 @@ namespace confighttp {
     const auto client = nvhttp::request_client(request->userp);
 
     const auto readiness = video::last_capture_readiness();
-    nlohmann::json body {{"ok", true}, {"readiness", nullptr}};
+    const auto session = rtsp_stream::find_session(client->uuid);
+    nlohmann::json body {
+      {"ok", true},
+      {"readiness", nullptr},
+      {"screen", describe_screen(session ? stream::session::screen_mode(*session) : std::nullopt)},
+    };
     if (readiness.checked && readiness.client == client->uuid) {
       body["readiness"] = {
         {"ok", readiness.ok},
@@ -3767,6 +3878,33 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+  std::string config_file_text(const nlohmann::json &settings) {
+    std::string text;
+    for (const auto &[k, v] : settings.items()) {
+      if (v.is_null()) {
+        continue;
+      }
+
+      // v.dump() will dump valid json, which we do not want for strings in the config right now
+      // we should migrate the config file to straight json and get rid of all this nonsense
+      auto value = v.is_string() ? v.get<std::string>() : v.dump();
+      // Blanks around a value mean nothing in the file, and not all of them read back.
+      value.erase(value.find_last_not_of(" \t") + 1);
+      value.erase(0, value.find_first_not_of(" \t"));
+      if (value.empty()) {
+        continue;
+      }
+
+      const auto line = k + " = " + value + '\n';
+      const auto read_back = config::parse_config(line);
+      if (read_back.size() != 1 || read_back.begin()->second != value) {
+        throw std::runtime_error("The settings file can't hold the value of \"" + k + "\": '#' starts a comment there, a value that starts with '[' ends at its ']', and line breaks can't be stored. Nothing was saved.");
+      }
+      text += line;
+    }
+    return text;
+  }
+
   /**
    * @brief Save the configuration settings.
    * @param response The HTTP response object.
@@ -3792,20 +3930,11 @@ namespace confighttp {
     std::stringstream ss;
     ss << request->content.rdbuf();
     try {
-      // TODO: Input Validation
-      std::stringstream config_stream;
       nlohmann::json output_tree;
       nlohmann::json input_tree = nlohmann::json::parse(ss);
-      for (const auto &[k, v] : input_tree.items()) {
-        if (v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
-          continue;
-        }
-
-        // v.dump() will dump valid json, which we do not want for strings in the config right now
-        // we should migrate the config file to straight json and get rid of all this nonsense
-        config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
+      if (!file_handler::update_file(config::sunshine.config_file, config_file_text(input_tree))) {
+        throw std::runtime_error("Couldn't write " + config::sunshine.config_file);
       }
-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
       // Plasma reads this at login, so it should not wait for a Hermes restart.
       // The web UI leaves out values equal to the default, which is disabled.
       {
@@ -3887,7 +4016,7 @@ namespace confighttp {
       }
 
       // Fixed command only: no request data is passed to a privileged shell.
-      constexpr auto install_command = R"EVDI(pkexec sh -c 'set -eu
+      constexpr auto install_script = R"EVDI(set -eu
 if command -v pacman >/dev/null 2>&1; then
   pacman -S --needed --noconfirm evdi
 elif command -v apt-get >/dev/null 2>&1; then
@@ -3905,7 +4034,7 @@ fi
 printf "options evdi initial_device_count=1\n" > /etc/modprobe.d/apollo-evdi.conf
 modprobe -r evdi 2>/dev/null || true
 modprobe evdi
-printf "evdi\\n" > /etc/modules-load.d/evdi.conf')EVDI";
+printf "evdi\\n" > /etc/modules-load.d/evdi.conf)EVDI";
 
       if (evdi_install_status.load() == 1) {
         output_tree["status"] = true;
@@ -3915,20 +4044,19 @@ printf "evdi\\n" > /etc/modules-load.d/evdi.conf')EVDI";
       }
 
       evdi_install_status.store(1);
-      std::thread([install_command] {
+      std::thread([install_script] {
         auto working_dir = boost::filesystem::path(std::getenv("HOME") ?: "/tmp");
         auto env = boost::this_process::environment();
         std::error_code ec;
-        auto child = platf::run_command(false, true, install_command, working_dir, env, nullptr, ec, nullptr);
+        const int exit_code = proc::run_and_wait("pkexec", {"sh", "-c", install_script}, working_dir, env, ec);
         if (ec) {
           BOOST_LOG(warning) << "Unable to launch EVDI installer: " << ec.message();
           evdi_install_status.store(3);
           return;
         }
 
-        child.wait();
-        if (child.exit_code() != 0) {
-          BOOST_LOG(warning) << "EVDI installer exited with code " << child.exit_code();
+        if (exit_code != 0) {
+          BOOST_LOG(warning) << "EVDI installer exited with code " << exit_code;
           evdi_install_status.store(3);
           return;
         }
@@ -4261,7 +4389,7 @@ printf "evdi\\n" > /etc/modules-load.d/evdi.conf')EVDI";
       }
 
       // Fixed package-manager commands only. No request value reaches the shell.
-      constexpr auto install_command = R"CLIP(pkexec sh -c 'set -eu
+      constexpr auto install_script = R"CLIP(set -eu
 if command -v pacman >/dev/null 2>&1; then
   pacman -S --needed --noconfirm wl-clipboard xclip
 elif command -v apt-get >/dev/null 2>&1; then
@@ -4272,20 +4400,19 @@ elif command -v dnf >/dev/null 2>&1; then
 else
   echo "Unsupported package manager. Install wl-clipboard and xclip manually." >&2
   exit 2
-fi')CLIP";
+fi)CLIP";
       clipboard_install_status.store(1);
-      std::thread([install_command] {
+      std::thread([install_script] {
         auto working_dir = boost::filesystem::path(std::getenv("HOME") ?: "/tmp");
         auto env = boost::this_process::environment();
         std::error_code ec;
-        auto child = platf::run_command(false, true, install_command, working_dir, env, nullptr, ec, nullptr);
+        const int exit_code = proc::run_and_wait("pkexec", {"sh", "-c", install_script}, working_dir, env, ec);
         if (ec) {
           BOOST_LOG(warning) << "Unable to launch clipboard installer: " << ec.message();
           clipboard_install_status.store(3);
           return;
         }
-        child.wait();
-        clipboard_install_status.store(child.exit_code() == 0 ? 2 : 3);
+        clipboard_install_status.store(exit_code == 0 ? 2 : 3);
       }).detach();
       output_tree["status"] = true;
       output_tree["installStatus"] = "running";
@@ -4418,8 +4545,10 @@ fi')CLIP";
           if (newPassword.empty() || newPassword != confirmPassword)
             errors.push_back("Password Mismatch");
           else {
-            http::save_user_creds(config::sunshine.credentials_file, newUsername, newPassword);
-            http::reload_user_creds(config::sunshine.credentials_file);
+            if (http::save_user_creds(config::sunshine.credentials_file, newUsername, newPassword) ||
+                http::reload_user_creds(config::sunshine.credentials_file)) {
+              throw std::runtime_error("Couldn't write " + config::sunshine.credentials_file);
+            }
             sessionCookie.clear(); // force re-login
             output_tree["status"] = true;
           }
@@ -4585,9 +4714,7 @@ fi')CLIP";
 
     print_req(request);
 
-    proc::proc.terminate();
-
-    // We may not return from this call
+    // This also ends the app. We may not return from this call.
     platf::restart();
   }
 
@@ -4639,8 +4766,13 @@ fi')CLIP";
 
     BOOST_LOG(warning) << "Requested quit from config page!"sv;
 
-    proc::proc.terminate();
+    // Quitting ends the app. A service stop signals the app's processes and undo
+    // commands too, so they have to be done before that, also when another
+    // thread is already closing the app.
     if (stop_service) {
+      if (proc::proc.terminate()) {
+        proc::proc.wait_until_settled(2min);
+      }
       platf::request_user_service_stop();
     }
 
@@ -4873,6 +5005,7 @@ fi')CLIP";
     server.resource["^/api/evdi/status$"]["GET"] = getEvdiStatus;
     server.resource["^/api/hermes-kms/status$"]["GET"] = getHermesKmsStatus;
     server.resource["^/api/clipboard/status$"]["GET"] = getClipboardStatus;
+    server.resource["^/api/webtransport/status$"]["GET"] = getWebTransportStatus;
     server.resource["^/api/clipboard/install$"]["POST"] = installClipboard;
     server.resource["^/api/hestia/v1/?$"]["GET"] = getHestiaCapabilities;
     server.resource["^/api/hestia/v1/capabilities$"]["GET"] = getHestiaCapabilities;
