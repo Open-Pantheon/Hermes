@@ -55,6 +55,7 @@ extern "C" {
 #ifdef HERMES_BUILD_WEBTRANSPORT
   #include "webtransport_listener.h"
   #include "webtransport_pause.h"
+  #include "webtransport_ticket.h"
 #endif
 
 import hermes.client_link_monitor;
@@ -233,6 +234,14 @@ namespace stream {
     std::uint8_t left[DS_EFFECT_PAYLOAD_SIZE];
     std::uint8_t right[DS_EFFECT_PAYLOAD_SIZE];
   };
+
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  struct control_media_ticket_t {
+    control_header_v2 header;
+
+    media_ticket_t offer;
+  };
+#endif
 
   struct control_hdr_mode_t {
     control_header_v2 header;
@@ -510,7 +519,10 @@ namespace stream {
     std::atomic<session::termination_reason_e> termination_reason {session::termination_reason_e::UNKNOWN};
     std::chrono::steady_clock::time_point started_at;
 #ifdef HERMES_BUILD_WEBTRANSPORT
-    std::shared_ptr<webtransport::media_offer_t> media_offer;
+    /// The control thread replaces it when the client asks for a new ticket.
+    std::atomic<std::shared_ptr<webtransport::media_offer_t>> media_offer;
+    media_ticket_limit_t media_ticket_limit;
+    crypto::p_named_cert_t paired_client;
     // Written independently by the video and audio broadcast threads.
     std::uint32_t media_video_sequence {};
     std::optional<std::uint64_t> media_video_timestamp_us;
@@ -535,7 +547,7 @@ namespace stream {
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
   static void apply_webtransport_keyframe_request(session_t &session) {
-    if (const auto &offer = session.media_offer; offer && offer->take_keyframe_request()) {
+    if (const auto offer = session.media_offer.load(); offer && offer->take_keyframe_request()) {
       session.video.idr_events->raise(true);
     }
   }
@@ -1240,6 +1252,63 @@ namespace stream {
     server->flush();
   }
 
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  /**
+   * @brief Offer WebTransport again after the client fell back to GameStream.
+   *
+   * Only for a launch that got an offer. A request that is not allowed gets no
+   * answer. Runs on the control thread.
+   */
+  void renew_media_offer(session_t &session) {
+    const auto previous = session.media_offer.load();
+    if (!previous || !previous->browser_certificate_sha256().empty() || session.config.controlProtocolType != 13 ||
+        session.state.load(std::memory_order_acquire) != session::state_e::RUNNING ||
+        !(session.permission.get() & crypto::PERM::_allow_view) ||
+        !session.media_ticket_limit.allow(std::chrono::steady_clock::now())) {
+      return;
+    }
+
+    std::shared_ptr<webtransport::media_offer_t> offer;
+    try {
+      // Checks the pairing and the route again, as for a launch. The listener
+      // does the same when the client uses the ticket.
+      const auto *peer = reinterpret_cast<const sockaddr *>(&session.control.peer->address.address);
+      offer = webtransport::prepare_media(session.paired_client, boost::asio::ip::make_address(platf::from_sockaddr(peer)));
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "Could not renew the WebTransport offer: "sv << e.what();
+    }
+    if (!offer) {
+      return;
+    }
+
+    // The new source has no receiver yet, so GameStream must play until then.
+    session.media_offer.store(offer);
+    set_media_pause(session, 0);
+    previous->withdraw();
+    previous->log_sender_stats(session.launch_session_id);
+    if (session.state.load() != session::state_e::RUNNING) {
+      offer->withdraw();
+      return;
+    }
+
+    control_media_ticket_t plaintext;
+    plaintext.header.type = media_ticket_type;
+    plaintext.header.payloadLength = sizeof(plaintext.offer);
+    plaintext.offer.port = offer->port();
+    plaintext.offer.longest_frame_gap_ms = std::chrono::ceil<std::chrono::milliseconds>(video::longest_frame_gap(session.config.monitor.encodingFramerate)).count();
+    plaintext.offer.ticket = offer->ticket_bytes();
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+      encrypted_payload;
+    const auto payload = encode_control(&session, util::view(plaintext), encrypted_payload);
+    if (payload.empty() || session.broadcast_ref->control_server.send(payload, session.control.peer)) {
+      BOOST_LOG(warning) << "Couldn't send a WebTransport ticket to ["sv << session.device_name << ']';
+      return;
+    }
+    BOOST_LOG(info) << "Offered WebTransport to ["sv << session.device_name << "] again"sv;
+  }
+#endif
+
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
@@ -1263,7 +1332,7 @@ namespace stream {
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
     server->map(media_pause_type, [](session_t *session, const std::string_view &payload) {
-      const auto &offer = session->media_offer;
+      const auto offer = session->media_offer.load();
       if (payload.empty() || !offer || session->config.controlProtocolType != 13) {
         return;
       }
@@ -1271,6 +1340,10 @@ namespace stream {
       const std::uint8_t tracks = offer->playing() ? payload.front() : 0;
       BOOST_LOG(debug) << "Client ["sv << session->device_name << "] paused GameStream tracks: "sv << static_cast<int>(tracks);
       set_media_pause(*session, tracks);
+    });
+
+    server->map(media_ticket_request_type, [](session_t *session, const std::string_view &) {
+      renew_media_offer(*session);
     });
 #endif
 
@@ -1851,7 +1924,7 @@ namespace stream {
       apply_webtransport_keyframe_request(*session);
       std::shared_ptr<video::packet_raw_t> retained_packet;
       std::shared_ptr<std::vector<std::uint8_t>> retained_replacements;
-      const auto &offer = session->media_offer;
+      const auto offer = session->media_offer.load();
       bool submitted = false;
       if (offer && offer->active()) {
         const auto sequence = session->media_video_sequence++;
@@ -2228,7 +2301,7 @@ namespace stream {
       auto *packet_data = &packet->data;
 #ifdef HERMES_BUILD_WEBTRANSPORT
       std::shared_ptr<audio::buffer_t> retained_audio;
-      const auto &offer = session->media_offer;
+      const auto offer = session->media_offer.load();
       if (offer && offer->active()) {
         const auto sequence = session->media_audio_sequence++;
         try {
@@ -2730,6 +2803,12 @@ namespace stream {
     }
 
     void record_termination(session_t &session, termination_reason_e reason) {
+#ifdef HERMES_BUILD_WEBTRANSPORT
+      // The threads take a moment to end. An unused ticket ends right away.
+      if (const auto offer = session.media_offer.load()) {
+        offer->withdraw();
+      }
+#endif
       std::lock_guard lock {termination_stats_mutex};
       session.ended_at = std::chrono::steady_clock::now();
       session.disconnected_at = std::chrono::system_clock::now();
@@ -2884,7 +2963,7 @@ namespace stream {
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
 #ifdef HERMES_BUILD_WEBTRANSPORT
-      if (const auto &offer = session.media_offer) {
+      if (const auto offer = session.media_offer.load()) {
         offer->log_sender_stats(session.launch_session_id);
       }
 #endif
@@ -3039,8 +3118,8 @@ namespace stream {
       });
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
-      if (session.media_offer && session.media_offer->has_gamepad()) {
-        input::start_webtransport_gamepad(session.input, session.media_offer, [weak = session.weak_from_this()] {
+      if (const auto offer = session.media_offer.load(); offer && offer->has_gamepad()) {
+        input::start_webtransport_gamepad(session.input, offer, [weak = session.weak_from_this()] {
           const auto active = weak.lock();
           if (!active || active->state.load(std::memory_order_acquire) != state_e::RUNNING || active->shutdown_event->peek()) {
             return false;
@@ -3093,6 +3172,7 @@ namespace stream {
       session->launch_session_id = launch_session.id;
 #ifdef HERMES_BUILD_WEBTRANSPORT
       session->media_offer = launch_session.media_offer;
+      session->paired_client = launch_session.paired_client;
 #endif
       session->gamepad_state = launch_session.gamepad_state;
       session->device_name = launch_session.device_name;

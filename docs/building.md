@@ -93,6 +93,14 @@ audio. A cleared bit resumes the track, video with a new keyframe. GameStream
 also resumes by itself when the client closes WebTransport, or stops answering
 for about two seconds.
 
+A ticket works once. To return to WebTransport later in the same stream, the
+client sends the empty encrypted control message `0x5509`. Hermes checks the
+pairing, permission and route again and answers with `0x550A`: the port (16 bits),
+the value of `hestiaWebTransportPause` (32 bits), both little-endian, and the 16
+bytes of a new ticket. The previous ticket stops working and GameStream resumes.
+Hermes gives a stream at most one ticket every two seconds and does not answer a
+request that it refuses.
+
 ## Packages
 
 The [Linux package staging instructions](modularization/mcpp-migration.md#stage-a-fedora-package-payload)
