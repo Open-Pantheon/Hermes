@@ -89,6 +89,15 @@ namespace webtransport {
   /// Prepare an offer after the caller has authorized this launch.
   std::shared_ptr<media_offer_t> prepare_media(const crypto::p_named_cert_t &verified, const boost::asio::ip::address &peer);
 
+  /// The bound port, or 0 with the reason why the listener does not run.
+  struct listener_state_t {
+    enum class reason_e { none, port_busy, port_reserved, identity, stopped, other };
+
+    std::uint16_t port {};
+    reason_e reason {};
+  };
+  listener_state_t listener_state();
+
   /// Return the bound port only for a currently paired client allowed on this route.
   std::uint16_t advertised_port(const crypto::p_named_cert_t &verified, const boost::asio::ip::address &peer);
 }

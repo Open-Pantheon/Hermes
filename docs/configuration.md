@@ -2159,18 +2159,41 @@ fullscreen game, move onto the virtual display.
 
 ### hestia_webtransport_port
 
-The UDP port for the experimental Hestia WebTransport endpoint. The
-default is 0, which disables the endpoint. This setting needs a
-[WebTransport-enabled build](building.md#experimental-hestia-webtransport).
+The UDP port of the experimental WebTransport route for Hestia. The default is
+0, which turns the route off. In the web UI, turn on **WebTransport for Hestia
+(experimental)** under **Configuration > Network**. It suggests the main port
+plus 14, which is `48003` with the default [port](#port), and shows whether
+Hermes listens on it. This setting needs a
+[build with WebTransport](building.md#experimental-hestia-webtransport), as in
+the Arch, Ubuntu and Fedora packages.
+
+~~~ini
+hestia_webtransport_port = 48003
+~~~
+
+Hestia uses the route only when it is turned on there too. Audio and video also
+stay available over GameStream, so a stream works without this port.
+
+If the host has a firewall, allow the port from your home network:
+
+~~~bash
+# ufw
+sudo ufw allow from 192.168.0.0/16 to any port 48003 proto udp
+# firewalld
+sudo firewall-cmd --permanent --add-port=48003/udp && sudo firewall-cmd --reload
+~~~
+
+A container without host networking must publish the port as well. Hermes does
+not add it to its [UPnP](#upnp) mappings.
+
+If the port is in use when Hermes starts, it tries again every 30 seconds.
+Hermes does not use a port that a stream needs itself, which are the main port
+plus 9 to 13.
+
 The host uses its configured address family and checks the current paired
 certificate and direct Internet permission before allowing control requests
-or an explicitly requested media mirror.
-
-Only paired HTTPS capability requests on a permitted route receive the bound
-port. The GameStream ports keep serving existing clients. Hermes does not add
-this experimental port to its UPnP mappings. If the port is in use when Hermes
-starts, it tries again every 30 seconds.
-
+or an explicitly requested media mirror. Only paired HTTPS capability requests
+on a permitted route receive the bound port.
 
 ### hestia_browser_webtransport_port
 

@@ -51,6 +51,11 @@ namespace confighttp {
   nlohmann::json hestia_capabilities_json();
 
   /**
+   * @brief Whether the WebTransport listener for Hestia runs, and if not, why.
+   */
+  nlohmann::json webtransport_status_json();
+
+  /**
    * @brief The fields the Web UI's config response computes for itself:
    *        host status, platform and version. Never configuration.
    *
