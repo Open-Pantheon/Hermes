@@ -164,8 +164,12 @@ namespace webtransport {
     if (!source_) {
       return;
     }
-    cancel_(listener_generation_, ticket_);
+    withdraw();
     hestia_webtransport_release_source(source_);
+  }
+
+  void media_offer_t::withdraw() const noexcept {
+    cancel_(listener_generation_, ticket_);
   }
 
   std::string media_offer_t::ticket() const {

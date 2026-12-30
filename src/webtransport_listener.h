@@ -52,6 +52,9 @@ namespace webtransport {
     media_offer_t &operator=(const media_offer_t &) = delete;
 
     std::string ticket() const;
+    const std::array<std::uint8_t, 16> &ticket_bytes() const noexcept { return ticket_; }
+    /// Make the ticket useless if no client took it yet.
+    void withdraw() const noexcept;
     const std::string &browser_certificate_sha256() const noexcept { return browser_certificate_sha256_; }
     const std::string &browser_websocket_url() const noexcept { return browser_websocket_url_; }
     std::uint16_t port() const noexcept { return port_; }
