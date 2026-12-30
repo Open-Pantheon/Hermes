@@ -2172,7 +2172,8 @@ hestia_webtransport_port = 48003
 ~~~
 
 Hestia uses the route only when it is turned on there too. Audio and video also
-stay available over GameStream, so a stream works without this port.
+stay available over GameStream, so a stream works without this port. A Hestia
+version that supports it pauses the GameStream copy while WebTransport plays.
 
 If the host has a firewall, allow the port from your home network:
 

@@ -85,6 +85,14 @@ claim the one-time ticket over WebTransport before starting RTSP. The RTSP
 session still sends GameStream audio and video. A failed offer or closed
 WebTransport source leaves the GameStream launch available.
 
+`hestiaWebTransportPause` in the same reply is the longest time in milliseconds
+between two pictures of a still screen. It also tells the client that it may
+pause the GameStream copy while WebTransport plays. The client sends the
+encrypted control message `0x5508` with one byte: bit 0 pauses video and bit 1
+audio. A cleared bit resumes the track, video with a new keyframe. GameStream
+also resumes by itself when the client closes WebTransport, or stops answering
+for about two seconds.
+
 ## Packages
 
 The [Linux package staging instructions](modularization/mcpp-migration.md#stage-a-fedora-package-payload)

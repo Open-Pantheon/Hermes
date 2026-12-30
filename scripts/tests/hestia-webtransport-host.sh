@@ -367,6 +367,27 @@ expect_listener_state() {
         jq -e --arg state "$1" --argjson port "$2" '. == {state: $state, port: $port}' > /dev/null
 }
 
+# Launch and cancel. Only a Hestia request for the route may see any of it.
+check_launch_offer() {
+    local query="uniqueid=0123456789abcdef&appid=$(find_app_id)&mode=1280x720x60&rikeyid=1&corever=1"
+    query+="&rikey=000102030405060708090a0b0c0d0e0f&localAudioPlayMode=0&surroundAudioInfo=196610"
+    local request=(curl --noproxy 127.0.0.1 --max-time 20 -fsS --cacert "$state/host.pem"
+        --cert "$client/client.pem" --key "$client/client.key")
+    local url="https://127.0.0.1:$((http_port - 5))"
+    local reply
+    reply=$("${request[@]}" "$url/launch?$query")
+    "${request[@]}" "$url/cancel?uniqueid=0123456789abcdef" > /dev/null
+    grep -Fq '<gamesession>1</gamesession>' <<< "$reply"
+    if grep -Fq hestia <<< "$reply"; then
+        return 1
+    fi
+    reply=$("${request[@]}" "$url/launch?$query&hestiaWebTransportMedia=1")
+    "${request[@]}" "$url/cancel?uniqueid=0123456789abcdef" > /dev/null
+    grep -Eq '<hestiaWebTransportTicket>[0-9A-Fa-f]{32}</hestiaWebTransportTicket>' <<< "$reply"
+    # A fifth of 60 fps, so 12 pictures a second on a still screen.
+    grep -Fq '<hestiaWebTransportPause>84</hestiaWebTransportPause>' <<< "$reply"
+}
+
 run_status() {
     local name=$1
     local port=$2
@@ -391,6 +412,9 @@ run_status() {
         run_rebound_media
     elif [[ -n $paired_media ]]; then
         run_media "$port"
+        if [[ $port -ne 0 ]]; then
+            check_launch_offer
+        fi
     fi
     stop_host
 }
