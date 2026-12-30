@@ -131,6 +131,9 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   EVDI virtual display whose removal takes the compositor more than a second:
   the EVDI event pump kept using the display's handle after it was closed
   ([#249](https://github.com/Open-Pantheon/Hermes/issues/249)).
+- The Arch package installs `libquadmath` and `mesa`, which Hermes loads at
+  startup. On a new Arch system Hermes could stop with "libquadmath.so.0:
+  cannot open shared object file".
 
 ### Changed
 - PyroWave (experimental) uses a graphics card before a built-in GPU for frames
