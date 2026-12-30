@@ -11,12 +11,17 @@
 #include <hestia_webtransport.h>
 
 #include "logging.h"
+#include "media_probe.h"
 #include "nvhttp.h"
+#include "stream.h"
 #include "utility.h"
 
 namespace webtransport {
   namespace {
+    using reason_e = listener_state_t::reason_e;
+
     std::atomic<std::uint16_t> active_port {};
+    std::atomic<reason_e> failure {};
     std::mutex listener_mutex;
     hestia_webtransport_handle *active_handle {};
     std::uint64_t listener_generation {};
@@ -27,6 +32,26 @@ namespace webtransport {
         hestia_webtransport_media_ticket ticket {};
         std::copy(bytes.begin(), bytes.end(), ticket.bytes);
         hestia_webtransport_cancel_media(active_handle, &ticket);
+      }
+    }
+
+    // Hermes opens these only when a stream starts. The listener must not take one first.
+    bool is_stream_port(std::uint16_t port) {
+      constexpr std::array offsets {stream::VIDEO_STREAM_PORT, stream::CONTROL_PORT, stream::AUDIO_STREAM_PORT,
+                                    stream::MIC_STREAM_PORT, media_probe::port_offset};
+      return std::ranges::any_of(offsets, [port](int offset) { return port == net::map_port(offset); });
+    }
+
+    reason_e start_failure(std::uint32_t status) {
+      switch (status) {
+        case HESTIA_WEBTRANSPORT_OK:
+          return reason_e::none;
+        case HESTIA_WEBTRANSPORT_BIND_FAILED:
+          return reason_e::port_busy;
+        case HESTIA_WEBTRANSPORT_INVALID_IDENTITY:
+          return reason_e::identity;
+        default:
+          return reason_e::other;
       }
     }
 
@@ -93,6 +118,11 @@ namespace webtransport {
       return false;
     }
     stop();
+    if (is_stream_port(requested_port_)) {
+      status_ = HESTIA_WEBTRANSPORT_INVALID_ARGUMENT;
+      failure = reason_e::port_reserved;
+      return false;
+    }
     const hestia_webtransport_options options {
       bind_ip_.c_str(), requested_port_,
       reinterpret_cast<const std::uint8_t *>(cert_.data()), cert_.size(),
@@ -100,6 +130,7 @@ namespace webtransport {
       authorize,
     };
     status_ = hestia_webtransport_start(&options, &handle_, &port_);
+    failure = start_failure(status_);
     if (status_ == HESTIA_WEBTRANSPORT_OK) {
       const std::lock_guard lock {listener_mutex};
       active_handle = handle_;
@@ -232,6 +263,7 @@ namespace webtransport {
       if (status == HESTIA_WEBTRANSPORT_MEDIA_SOURCE_CLOSED) {
         // The listener stopped by itself. Withdraw its port until refresh() restarts it.
         const auto port = active_port.exchange(0);
+        failure = reason_e::stopped;
         BOOST_LOG(warning) << "Hestia WebTransport on UDP " << port << " stopped unexpectedly";
       }
       if (status != HESTIA_WEBTRANSPORT_OK) {
@@ -243,6 +275,10 @@ namespace webtransport {
     }
     std::copy_n(ticket.bytes, offer->ticket_.size(), offer->ticket_.begin());
     return offer;
+  }
+
+  listener_state_t listener_state() {
+    return {active_port.load(), failure.load()};
   }
 
   std::uint16_t advertised_port(const crypto::p_named_cert_t &verified, const boost::asio::ip::address &peer) {

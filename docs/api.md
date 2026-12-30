@@ -174,6 +174,13 @@ if it is not.
 Install the clipboard helper this host is missing. On Linux pkexec owns the
 privilege prompt, so Hermes never handles an admin password.
 
+## WebTransport for Hestia
+
+### GET /api/webtransport/status
+Report the `state` of the [WebTransport listener](configuration.md#hestia_webtransport_port)
+and its UDP `port`. The state is `unsupported`, `off`, `starting`, `listening`,
+or why it does not run: `port_busy`, `port_reserved`, `identity`, `stopped` or `failed`.
+
 ## Hestia API v1
 
 Authenticated by the paired client certificate, not the admin password — see

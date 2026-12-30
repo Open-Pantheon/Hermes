@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import type { Configuration } from '../../config-types'
 import { computed, ref } from 'vue'
+import HestiaWebTransport from './network/HestiaWebTransport.vue'
 import InternetAccess from './network/InternetAccess.vue'
+import { webTransportPort } from '../../webTransport'
 
 const props = defineProps<{
   platform: string;
@@ -12,8 +14,9 @@ const defaultPort = 47989
 
 const config = ref(props.config)
 const browserStreamingSet = Object.entries(config.value)
-  .some(([option, value]) => /^hestia_(browser_)?web/.test(option) && !['', '0', '[]'].includes(String(value ?? '').trim()))
+  .some(([option, value]) => /^hestia_browser_/.test(option) && !['', '0', '[]'].includes(String(value ?? '').trim()))
 const effectivePort = computed(() => Number(config.value.port ?? defaultPort))
+const nativePort = computed(() => webTransportPort(config.value.hestia_webtransport_port))
 </script>
 
 <template>
@@ -122,6 +125,11 @@ const effectivePort = computed(() => Number(config.value.port ?? defaultPort))
           <td>{{+effectivePort + 9}} - {{+effectivePort + 13}}</td>
           <td>{{ $t('config.port_media', { microphone: +effectivePort + 12, bandwidth: +effectivePort + 13 }) }}</td>
         </tr>
+        <tr v-if="nativePort">
+          <td>{{ $t('config.port_udp') }}</td>
+          <td>{{nativePort}}</td>
+          <td>{{ $t('config.port_webtransport') }}</td>
+        </tr>
         </tbody>
       </table>
       <div class="form-text">{{ $t('config.port_forward_note') }}</div>
@@ -137,6 +145,8 @@ const effectivePort = computed(() => Number(config.value.port ?? defaultPort))
       <div class="form-text">{{ $t('config.address_family_desc') }}</div>
     </div>
 
+    <HestiaWebTransport :config="config"></HestiaWebTransport>
+
     <!-- Ping Timeout -->
     <div class="mb-3">
       <label for="ping_timeout" class="form-label">{{ $t('config.ping_timeout') }}</label>
@@ -148,13 +158,6 @@ const effectivePort = computed(() => Number(config.value.port ?? defaultPort))
     <details class="config-details" :open="browserStreamingSet">
       <summary><h2>{{ $t('config.section_browser') }}</h2></summary>
       <p class="form-text mb-3">{{ $t('config.section_browser_desc') }}</p>
-
-      <div class="mb-3">
-        <label for="hestia_webtransport_port" class="form-label">{{ $t('config.hestia_webtransport_port') }}</label>
-        <input id="hestia_webtransport_port" type="number" min="0" max="65535" step="1"
-               class="form-control" placeholder="0" v-model="config.hestia_webtransport_port" />
-        <div class="form-text">{{ $t('config.hestia_webtransport_port_desc') }}</div>
-      </div>
 
       <div class="mb-3">
         <label for="hestia_browser_webtransport_port" class="form-label">{{ $t('config.hestia_browser_webtransport_port') }}</label>

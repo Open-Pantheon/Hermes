@@ -9,6 +9,7 @@
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/network.h>
+#include <src/utility.h>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -119,6 +120,21 @@ TEST_F(PreflightTest, ShapeIsWellFormed) {
 
   // `ready` must be the negation of "any check failed".
   ASSERT_EQ(preflight["ready"].get<bool>(), !any_fail);
+}
+
+TEST(WebTransportStatusTest, SaysWhetherThisBuildIncludesIt) {
+  const auto saved = config::nvhttp.webtransport_port;
+  const auto restore = util::fail_guard([saved] { config::nvhttp.webtransport_port = saved; });
+
+  config::nvhttp.webtransport_port = 0;
+#ifdef HERMES_BUILD_WEBTRANSPORT
+  EXPECT_EQ(confighttp::webtransport_status_json(), nlohmann::json({{"state", "off"}, {"port", 0}}));
+#else
+  const nlohmann::json unsupported {{"state", "unsupported"}, {"port", 0}};
+  EXPECT_EQ(confighttp::webtransport_status_json(), unsupported);
+  config::nvhttp.webtransport_port = 48003;
+  EXPECT_EQ(confighttp::webtransport_status_json(), unsupported);
+#endif
 }
 
 // The config response reports host state (virtual-display readiness, whether

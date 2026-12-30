@@ -105,7 +105,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=hestia-status-fixtur
     -addext basicConstraints=critical,CA:FALSE \
     -keyout "$client/client.key" -out "$client/client.pem" > /dev/null 2>&1
 jq -n --rawfile cert "$client/client.pem" --arg id "$host_id" \
-    '{root:{uniqueid:$id,
+    '{username:"fixture",salt:"fixture",password:"fixture",root:{uniqueid:$id,
         named_devices:[{name:"Hestia status fixture",uuid:"87135f4d-1023-44c7-97f9-1e5dab3ec091",cert:$cert}]}}' \
     > "$state/hermes_state.json"
 jq -n --rawfile cert "$client/client.pem" --rawfile key "$client/client.key" \
@@ -360,6 +360,13 @@ wait_for_listener() {
     grep -Fq "$banner" "$log"
 }
 
+expect_listener_state() {
+    curl --noproxy 127.0.0.1 --max-time 5 -fsS --cacert "$state/host.pem" \
+        -H "Authorization: Bearer $(< "$XDG_RUNTIME_DIR/hermes/local-api.token")" \
+        "https://127.0.0.1:$((http_port + 1))/api/webtransport/status" |
+        jq -e --arg state "$1" --argjson port "$2" '. == {state: $state, port: $port}' > /dev/null
+}
+
 run_status() {
     local name=$1
     local port=$2
@@ -368,6 +375,9 @@ run_status() {
     start_host "$name" "$port"
     if [[ $port -ne 0 ]]; then
         wait_for_listener "$fixture/host-$name.log" "Hestia WebTransport status listening on UDP $port"
+        expect_listener_state listening "$port"
+    else
+        expect_listener_state off 0
     fi
     report=$(timeout 20s "$paired_status" "$client" "$host_id")
     printf '%s\n' "$report"
@@ -404,6 +414,7 @@ time.sleep(120)
     [[ -s $fixture/port-held ]]
     start_host busy "$status_port"
     wait_for_listener "$log" "Could not start Hestia WebTransport on UDP $status_port"
+    expect_listener_state port_busy "$status_port"
     report=$(timeout 20s "$paired_status" "$client" "$host_id")
     grep -Fq 'Hermes did not advertise a supported WebTransport endpoint' <<< "$report"
 
@@ -415,6 +426,19 @@ time.sleep(120)
     report=$(timeout 20s "$paired_status" "$client" "$host_id")
     printf '%s\n' "$report"
     grep -Fq 'Paired WebTransport status ready' <<< "$report"
+    expect_listener_state listening "$status_port"
+    stop_host
+}
+
+run_stream_port() {
+    # GameStream's video port. The listener must leave it alone.
+    local port=$((http_port + 9))
+    start_host reserved "$port"
+    wait_for_listener "$fixture/host-reserved.log" "Could not start Hestia WebTransport on UDP $port"
+    expect_listener_state port_reserved "$port"
+    if [[ -n $paired_media ]]; then
+        run_media 0
+    fi
     stop_host
 }
 
@@ -520,6 +544,7 @@ run_browser() {
 run_status enabled "$status_port" 'Paired WebTransport status ready'
 run_status disabled 0 'Paired GameStream status ready'
 run_busy_port
+run_stream_port
 if [[ ${HERMES_TEST_NATIVE_FAILOVER:-0} == 1 ]]; then
     test -x "$paired_media"
     run_status interrupted "$status_port" 'Paired WebTransport status ready'

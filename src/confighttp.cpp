@@ -1924,6 +1924,40 @@ namespace confighttp {
     send_response(response, capabilities);
   }
 
+  nlohmann::json webtransport_status_json() {
+#ifdef HERMES_BUILD_WEBTRANSPORT
+    if (config::nvhttp.webtransport_port == 0) {
+      return {{"state", "off"}, {"port", 0}};
+    }
+    const auto [port, failure] = webtransport::listener_state();
+    if (port != 0) {
+      return {{"state", "listening"}, {"port", port}};
+    }
+    using enum webtransport::listener_state_t::reason_e;
+    const auto state = failure == none          ? "starting" :
+                       failure == port_busy     ? "port_busy" :
+                       failure == port_reserved ? "port_reserved" :
+                       failure == identity      ? "identity" :
+                       failure == stopped       ? "stopped" :
+                                                  "failed";
+    return {{"state", state}, {"port", config::nvhttp.webtransport_port}};
+#else
+    return {{"state", "unsupported"}, {"port", 0}};
+#endif
+  }
+
+  /**
+   * @brief Get the state of the WebTransport listener for Hestia.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   */
+  void getWebTransportStatus(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    send_response(response, webtransport_status_json());
+  }
+
   void getHestiaBrowserEndpoint(resp_https_t response, req_https_t request) {
     if (!authenticate(response, request)) {
       return;
@@ -4945,6 +4979,7 @@ fi)CLIP";
     server.resource["^/api/evdi/status$"]["GET"] = getEvdiStatus;
     server.resource["^/api/hermes-kms/status$"]["GET"] = getHermesKmsStatus;
     server.resource["^/api/clipboard/status$"]["GET"] = getClipboardStatus;
+    server.resource["^/api/webtransport/status$"]["GET"] = getWebTransportStatus;
     server.resource["^/api/clipboard/install$"]["POST"] = installClipboard;
     server.resource["^/api/hestia/v1/?$"]["GET"] = getHestiaCapabilities;
     server.resource["^/api/hestia/v1/capabilities$"]["GET"] = getHestiaCapabilities;
