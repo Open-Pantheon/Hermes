@@ -10,7 +10,7 @@ if [[ ${1:-} == --fetch ]]; then
 fi
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 sdk="$(realpath -m -- "${1:-${repo_root}/target/hestia-webtransport}")"
-revision=ef973e24ae62a9b51bbe1b7d4f861d19dd687232
+revision=da3f242151c05345be824a9d9c3777f6c2f768ea
 features=hermes-abi,browser-websocket
 src="$sdk/src"
 manifest="$src/crates/hestia-webtransport/Cargo.toml"
