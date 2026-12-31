@@ -1950,7 +1950,7 @@ namespace nvhttp {
    * this, the first client's geometry outlives it: A streams at 1440p and
    * disconnects, B comes back to the same app at 1080p and gets A's mode.
    */
-  static std::string follow_client_on_shared_display(const rtsp_stream::launch_session_t &launch_session) {
+  std::string follow_client_on_shared_display(const rtsp_stream::launch_session_t &launch_session) {
     if (launch_session.width > 0 && launch_session.height > 0) {
       // The scale and the doubled refresh rate that a launch applies belong to
       // the display's mode. They are not in launch_session: a display for this

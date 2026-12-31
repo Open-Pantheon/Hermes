@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -20,13 +21,23 @@ namespace VDISPLAY::hermes_kms {
   constexpr std::uint32_t colorspace_bt2020_rgb = 9;
 
   /**
-   * The luminance to connect an output with for a client's screen. SET_OUTPUT
-   * refuses what an EDID cannot say, so this is the nearest that it can.
+   * Keep the client's limits within the range SET_OUTPUT accepts.
    */
   constexpr video::screen_luminance_t output_luminance(video::screen_luminance_t screen) {
+    if (screen.frame_average >= screen.peak) {
+      screen.frame_average = 0;
+    }
     screen.peak = std::clamp<std::uint32_t>(screen.peak, 100, 10000);
     if (screen.frame_average) {
-      screen.frame_average = std::clamp<std::uint32_t>(screen.frame_average, 52, screen.peak);
+      // KWin can use the frame average as SDR white on a new display. Leave
+      // it unspecified if the driver's CTA-861 rounding puts it at the peak.
+      const auto code = [](std::uint32_t nits) {
+        return static_cast<unsigned>(32 * std::log2(nits / 50.0));
+      };
+      screen.frame_average = std::max<std::uint32_t>(screen.frame_average, 52);
+      if (code(screen.frame_average) >= code(screen.peak)) {
+        screen.frame_average = 0;
+      }
     }
     screen.min = std::min(screen.min, screen.peak * 100);  // A hundredth of the peak.
     return screen;

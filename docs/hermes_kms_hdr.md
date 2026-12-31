@@ -56,18 +56,21 @@ these arguments of `/launch` and `/resume`:
 | `hdrMaxFrameAverageLuminance` | cd/m² | The brightest a whole picture may be |
 | `hdrMinLuminance` | 0.0001 cd/m² | The darkest |
 
-For an HDR stream, Hermes puts them in the EDID of its Hermes-KMS output, moved
-to the nearest value the driver accepts. The peak is required; the others may be
-missing. They win over limits set on the host, with the driver's option
-`hdr_reference_peak_nits` or in configfs; those are for clients that name none.
+For an HDR stream, Hermes puts these limits in the EDID of its Hermes-KMS output.
+The peak is required. The other values are optional. Hermes fits the values to
+the driver's range and omits the frame average if it reaches or exceeds the peak,
+including when both map to the same CTA-861 code. The peak and minimum still
+apply. The driver's `hdr_reference_peak_nits` and configfs settings apply when
+the client sends no peak.
 
 When a client returns alone to a running app on a shared virtual display,
 both `/launch` and `/resume` apply that client's limits, or the driver's own
 if the client sends none. An isolated or Detached session belongs to the
 device that started it and keeps the limits it started with.
 
-This needs a Hermes-KMS with `HERMES_KMS_CAP_HDR_LUMINANCE`, which no release
-has yet, and HDR enabled on its card. Otherwise the output keeps the driver's
+This needs a Hermes-KMS with `HERMES_KMS_CAP_HDR_LUMINANCE`
+([Hermes-KMS #46](https://github.com/Open-Pantheon/Hermes-KMS/pull/46))
+and HDR enabled on its card. Otherwise the output keeps the driver's
 limits, and the log says so. EVDI and Hyprland's outputs have no HDR.
 
 KWin takes the frame average as the "SDR brightness" of a monitor it has not
