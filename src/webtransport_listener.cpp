@@ -231,13 +231,15 @@ namespace webtransport {
   }
 
   bool media_offer_t::submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
-                             std::span<const std::uint8_t> payload, std::shared_ptr<void> owner) const noexcept {
+                             std::span<const std::uint8_t> payload, std::shared_ptr<void> owner, bool keyframe) const noexcept {
     auto *context = new (std::nothrow) std::shared_ptr<void>(std::move(owner));
     if (!context) {
       return false;
     }
     const hestia_webtransport_media_buffer buffer {payload.data(), payload.size(), context, release_payload};
-    const auto kind = track == track_e::video ? HESTIA_WEBTRANSPORT_VIDEO : HESTIA_WEBTRANSPORT_OPUS;
+    const auto kind = track == track_e::opus ? HESTIA_WEBTRANSPORT_OPUS :
+                      keyframe               ? HESTIA_WEBTRANSPORT_VIDEO_KEYFRAME :
+                                               HESTIA_WEBTRANSPORT_VIDEO_DELTA;
     const auto status = hestia_webtransport_submit_media(source_, kind, sequence, timestamp_us, &buffer);
     if (status != HESTIA_WEBTRANSPORT_OK) {
       release_payload(context);
