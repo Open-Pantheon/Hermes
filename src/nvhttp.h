@@ -94,6 +94,9 @@ namespace nvhttp {
   std::shared_ptr<rtsp_stream::launch_session_t>
   make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p);
 
+  /// Apply the returning client's mode and HDR limits to the running app's shared display.
+  std::string follow_client_on_shared_display(const rtsp_stream::launch_session_t &launch_session);
+
   /**
    * @brief Setup the nvhttp server.
    * @param pkey

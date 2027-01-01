@@ -27,6 +27,26 @@ namespace {
   }
 }  // namespace
 
+TEST(HermesColor, OutputsTakeTheNearestLuminanceAnEdidCanSay) {
+  using video::screen_luminance_t;
+  EXPECT_EQ(output_luminance({1300, 800, 5}), (screen_luminance_t {1300, 800, 5}));
+  // Zeros mean that the client doesn't know.
+  EXPECT_EQ(output_luminance({600, 0, 0}), (screen_luminance_t {600, 0, 0}));
+  EXPECT_EQ(output_luminance({80, 20, 9000}), (screen_luminance_t {100, 52, 9000}));
+  EXPECT_EQ(output_luminance({20000, 800, 5}), (screen_luminance_t {10000, 800, 5}));
+  EXPECT_EQ(output_luminance({500, 800, 60000}), (screen_luminance_t {500, 0, 50000}));
+}
+
+TEST(HermesColor, LeavesOutAnAverageIndistinguishableFromThePeak) {
+  using video::screen_luminance_t;
+  EXPECT_EQ(output_luminance({500, 500, 5}), (screen_luminance_t {500, 0, 5}));
+  EXPECT_EQ(output_luminance({80, 80, 5}), (screen_luminance_t {100, 0, 5}));
+  EXPECT_EQ(output_luminance({20000, 10000, 5}), (screen_luminance_t {10000, 0, 5}));
+  // The EDID rounds 499 and 500 down to code 106, but 496 to 105.
+  EXPECT_EQ(output_luminance({500, 499, 5}), (screen_luminance_t {500, 0, 5}));
+  EXPECT_EQ(output_luminance({500, 496, 5}), (screen_luminance_t {500, 496, 5}));
+}
+
 TEST(HermesColor, UnknownStateAndSdrAreNotHdr) {
   color_t color {};
   EXPECT_FALSE(color.known());

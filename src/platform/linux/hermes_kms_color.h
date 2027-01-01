@@ -4,9 +4,13 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+
+#include "src/screen_luminance.h"
 
 namespace VDISPLAY::hermes_kms {
   constexpr std::uint64_t cap_frame_color = 1ULL << 18;
@@ -15,6 +19,29 @@ namespace VDISPLAY::hermes_kms {
   constexpr std::uint32_t color_rgb_full_range = 1U << 2;
   constexpr std::uint32_t colorspace_default = 0;
   constexpr std::uint32_t colorspace_bt2020_rgb = 9;
+
+  /**
+   * Keep the client's limits within the range SET_OUTPUT accepts.
+   */
+  constexpr video::screen_luminance_t output_luminance(video::screen_luminance_t screen) {
+    if (screen.frame_average >= screen.peak) {
+      screen.frame_average = 0;
+    }
+    screen.peak = std::clamp<std::uint32_t>(screen.peak, 100, 10000);
+    if (screen.frame_average) {
+      // KWin can use the frame average as SDR white on a new display. Leave
+      // it unspecified if the driver's CTA-861 rounding puts it at the peak.
+      const auto code = [](std::uint32_t nits) {
+        return static_cast<unsigned>(32 * std::log2(nits / 50.0));
+      };
+      screen.frame_average = std::max<std::uint32_t>(screen.frame_average, 52);
+      if (code(screen.frame_average) >= code(screen.peak)) {
+        screen.frame_average = 0;
+      }
+    }
+    screen.min = std::min(screen.min, screen.peak * 100);  // A hundredth of the peak.
+    return screen;
+  }
 
   // Fixed-width mirror of drm_hermes_kms_frame_color. Explicit padding keeps
   // the native/compat ABI identical without depending on installed KMS headers.

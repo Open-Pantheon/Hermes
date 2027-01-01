@@ -2286,7 +2286,8 @@ exec "$@"
       session_owner_uid,
       linux_virtual_display_layout(app.virtual_display_layout),
       isolated_session,
-      launch_session->enable_hdr
+      launch_session->enable_hdr,
+      launch_session->screen_luminance
     );
     if (display_name.empty()) {
       return 503;
@@ -2312,7 +2313,7 @@ exec "$@"
       return 503;
     }
     if (!isolated_session &&
-        !VDISPLAY::configureVirtualDisplayHdr(display_name, launch_session->enable_hdr)) {
+        !VDISPLAY::configureVirtualDisplayHdr(display_name, launch_session->enable_hdr, launch_session->screen_luminance)) {
       launch_session->launch_error_message = "The virtual display could not apply the requested HDR/SDR mode.";
       VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
       return 503;
@@ -4297,7 +4298,8 @@ exec "$@"
           std::nullopt,
           linux_virtual_display_layout(vd_layout),
           false,
-          launch_session->enable_hdr
+          launch_session->enable_hdr,
+          launch_session->screen_luminance
         );
 
         // No matter we get the display name or not, the virtual display might still be created.
@@ -4368,7 +4370,7 @@ exec "$@"
           this->virtual_display = true;
           this->display_name = vdisplayName;
 
-          if (!VDISPLAY::configureVirtualDisplayHdr(this->display_name, launch_session->enable_hdr)) {
+          if (!VDISPLAY::configureVirtualDisplayHdr(this->display_name, launch_session->enable_hdr, launch_session->screen_luminance)) {
             launch_session->launch_error_message = "The virtual display could not apply the requested HDR/SDR mode.";
             return 503;
           }

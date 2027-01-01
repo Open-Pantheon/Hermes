@@ -367,14 +367,23 @@ expect_listener_state() {
         jq -e --arg state "$1" --argjson port "$2" '. == {state: $state, port: $port}' > /dev/null
 }
 
-# Launch and cancel. Only a Hestia request for the route may see any of it.
-check_launch_offer() {
-    local query="uniqueid=0123456789abcdef&appid=$(find_app_id)&mode=1280x720x60&rikeyid=1&corever=1"
+# Only a Hestia request for the route may see an offer.
+check_media_offers() {
+    local query="uniqueid=0123456789abcdef&mode=1280x720x60&rikeyid=1&corever=1"
     query+="&rikey=000102030405060708090a0b0c0d0e0f&localAudioPlayMode=0&surroundAudioInfo=196610"
     local request=(curl --noproxy 127.0.0.1 --max-time 20 -fsS --cacert "$state/host.pem"
         --cert "$client/client.pem" --key "$client/client.key")
     local url="https://127.0.0.1:$((http_port - 5))"
     local reply
+    # run_media closed its stream and left the app running. Resume with a
+    # different screen and ask for WebTransport in the same request.
+    local hdr="hdrMode=1&hdrMaxLuminance=500&hdrMaxFrameAverageLuminance=499&hdrMinLuminance=5"
+    reply=$("${request[@]}" "$url/resume?$query&$hdr&hestiaWebTransportMedia=1")
+    "${request[@]}" "$url/cancel?uniqueid=0123456789abcdef" > /dev/null
+    grep -Fq '<resume>1</resume>' <<< "$reply"
+    grep -Eq '<hestiaWebTransportTicket>[0-9A-Fa-f]{32}</hestiaWebTransportTicket>' <<< "$reply"
+
+    query+="&appid=$(find_app_id)"
     reply=$("${request[@]}" "$url/launch?$query")
     "${request[@]}" "$url/cancel?uniqueid=0123456789abcdef" > /dev/null
     grep -Fq '<gamesession>1</gamesession>' <<< "$reply"
@@ -413,7 +422,7 @@ run_status() {
     elif [[ -n $paired_media ]]; then
         run_media "$port"
         if [[ $port -ne 0 ]]; then
-            check_launch_offer
+            check_media_offers
         fi
     fi
     stop_host
