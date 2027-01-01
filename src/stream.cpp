@@ -1947,7 +1947,7 @@ namespace stream {
           }
           session->media_video_timestamp_us = timestamp;
           submitted = offer->submit(webtransport::media_offer_t::track_e::video, sequence, timestamp,
-                                    {reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size()}, std::move(owner));
+                                    {reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size()}, std::move(owner), packet->is_idr());
         } catch (const std::bad_alloc &) {
           // An optional handoff cannot interrupt the existing RTP sender.
         }

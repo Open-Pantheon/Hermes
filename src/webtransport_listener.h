@@ -71,9 +71,10 @@ namespace webtransport {
     void close_gamepad() noexcept;
 
     enum class track_e { video, opus };
+    /// @param keyframe Whether a video picture is a keyframe. Not used for Opus.
     /// @return Whether the sender took the payload.
     bool submit(track_e track, std::uint32_t sequence, std::uint64_t timestamp_us,
-                std::span<const std::uint8_t> payload, std::shared_ptr<void> owner) const noexcept;
+                std::span<const std::uint8_t> payload, std::shared_ptr<void> owner, bool keyframe = false) const noexcept;
 
   private:
     friend std::shared_ptr<media_offer_t> prepare_media(const crypto::p_named_cert_t &, const boost::asio::ip::address &);
