@@ -12,6 +12,13 @@ namespace {
   using namespace std::chrono_literals;
   using namespace VDISPLAY::hermes_kms;
 
+  TEST(HermesNvenc, TiledScanoutCannotUseCpuCopy) {
+    using platf::mem_type_e;
+    EXPECT_EQ(capture_route(mem_type_e::cuda, false, false, true), capture_route_e::zero_copy);
+    EXPECT_EQ(capture_route(mem_type_e::cuda, false, true, true), capture_route_e::refused);
+    EXPECT_EQ(capture_route(mem_type_e::cuda, false, false, false), capture_route_e::cpu_copy);
+  }
+
   status_t ready_scanout() {
     status_t status {};
     status.flags = status_output_enabled | status_connected | status_scanout_active |

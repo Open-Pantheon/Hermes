@@ -25,16 +25,20 @@ namespace VDISPLAY::hermes_kms {
    * @brief How a Hermes-KMS display is captured.
    * @param memory Where the encoder wants its frames.
    * @param force_cpu_copy Copy for VA-API too, for tests.
-   * @details NVENC needs the copy: NVIDIA's EGL import of these system-memory
+   * @param tiled_cuda The NVENC scanout has the validated NVIDIA tiled layout.
+   * @details Linear NVENC frames need the copy: NVIDIA's EGL import of these system-memory
    * DMA-BUFs reads the wrong pages beyond the first ones (diagonal-stripe
    * corruption). PyroWave asks for system memory when the host encodes with
    * Vulkan Video, and uploads the copy to a GPU. No other codec can use system
    * memory here, so a host without a hardware encoder still fails the launch
    * checks, which don't use PyroWave.
    */
-  constexpr capture_route_e capture_route(platf::mem_type_e memory, bool pyrowave, bool force_cpu_copy) {
+  constexpr capture_route_e capture_route(platf::mem_type_e memory, bool pyrowave, bool force_cpu_copy, bool tiled_cuda = false) {
     switch (memory) {
       case platf::mem_type_e::cuda:
+        if (tiled_cuda) {
+          return force_cpu_copy ? capture_route_e::refused : capture_route_e::zero_copy;
+        }
         return capture_route_e::cpu_copy;
       case platf::mem_type_e::vaapi:
         return force_cpu_copy ? capture_route_e::cpu_copy : capture_route_e::zero_copy;

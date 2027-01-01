@@ -40,6 +40,7 @@
 #include "game_hdr_glsl.h"
 #include "graphics.h"
 #include "hermes_kms_capture.h"
+#include "hermes_nvenc_layout.h"
 #include "kms_plane.h"
 #include "misc.h"
 #include "pyrowave.h"
@@ -2578,6 +2579,21 @@ namespace platf {
       std::unique_ptr<vulkan::rgb_input_t> input;
     };
 
+    bool nvenc_tiled_frame(const VDISPLAY::HermesKmsFrame &frame) {
+      return nvenc_tiled_layout(frame.fourcc, frame.modifier, frame.plane_count, frame.offset[0],
+                                frame.pitch[0], frame.width, frame.color.pq());
+    }
+
+    // Keep a single binding from scanout discovery through capture. The
+    // consumer must recheck its layout on each frame after a modeset.
+    struct hermes_source_t {
+      file_t fd;
+      int w {}, h {}, refresh_hz {};
+      VDISPLAY::hermes_kms::color_t color;
+      uint32_t fourcc {};
+      bool tiled_cuda {};
+    };
+
     // Zero-copy capture of a Hermes-KMS virtual display.
     //
     // Unlike the KMS path, this never reads the scanout through drmModeGetFB +
@@ -2623,27 +2639,17 @@ namespace platf {
         }
       }
 
-      int init(const std::string &display_name, const ::video::config_t &config, display_refusal_t *refusal) {
+      int init(const std::string &display_name, const ::video::config_t &config, hermes_source_t &source, display_refusal_t *refusal) {
         probe_only = config.encoder_probe;
         if (!refusal || !refusal->lasting()) {
           BOOST_LOG(info) << "Hermes-KMS zero-copy capture path selected for ["sv << display_name << ']';
         }
 
-        hermes_fd = VDISPLAY::hermesKmsOpenCapture(display_name);
-        if (hermes_fd < 0) {
-          return -1;
-        }
-
-        int w = 0;
-        int h = 0;
-        if (!wait_hermes_capture_size(hermes_fd, w, h, refresh_hz)) {
-          return -1;
-        }
-
-        if (!VDISPLAY::hermesKmsCaptureColor(hermes_fd, source_color, source_fourcc)) {
-          BOOST_LOG(error) << "Hermes-KMS: cannot acquire initial colour state: " << strerror(errno);
-          return -1;
-        }
+        hermes_fd = std::exchange(source.fd.el, -1);
+        const auto w = source.w, h = source.h;
+        refresh_hz = source.refresh_hz;
+        source_color = source.color;
+        source_fourcc = source.fourcc;
         if (source_color.known() && source_color.colorspace == VDISPLAY::hermes_kms::colorspace_bt2020_rgb && !source_color.pq()) {
           return refuse_display(refusal, bt2020_sdr_refusal);
         }
@@ -2721,12 +2727,6 @@ namespace platf {
           // Same descriptor flow as display_vram_t: the GL/CUDA device imports
           // the Hermes DMA-BUFs through EGL on the NVIDIA GPU and encodes with
           // NVENC. The Hermes render node stays capture-only.
-          //
-          // NOTE: NVENC sessions for Hermes-KMS displays currently capture
-          // through a CPU copy, because NVIDIA's EGL import of these
-          // system-memory DMA-BUFs reads wrong pages past the first ones.
-          // This branch is the intended zero-copy path once that import is
-          // reliable and is kept buildable on purpose.
           return cuda::make_avcodec_gl_encode_device(width, height, img_offset_x, img_offset_y);
         }
 #endif
@@ -2782,7 +2782,8 @@ namespace platf {
         accumulate_capture_metric("hermes-kms", frame.acquire_ns);
 
         if (frame.width != img_width || frame.height != img_height ||
-            frame.fourcc != source_fourcc || !(frame.color == source_color)) {
+            frame.fourcc != source_fourcc || !(frame.color == source_color) ||
+            (mem_type == mem_type_e::cuda && !nvenc_tiled_frame(frame))) {
           // Rebuild before handing a differently encoded frame to the encoder.
           // The display's immutable colour snapshot also supplies its HDR SEI.
 
@@ -2932,13 +2933,8 @@ namespace platf {
 
     // Hermes-KMS capture through a CPU copy of the scanout DMA-BUF.
     //
-    // The CPU view of the Hermes framebuffer is always pixel-correct, while
-    // NVIDIA's EGL import of these system-memory DMA-BUFs has been observed to
-    // read the wrong pages beyond the first ones (visible as diagonal
-    // stripes). Until that import path is proven reliable, NVENC sessions map
-    // the buffer, de-pad the rows on the CPU and let the regular RAM->CUDA
-    // upload path feed the encoder. Costs one memcpy per frame (~1-2 ms at
-    // 1440p-class sizes); correctness over the last microseconds.
+    // NVIDIA EGL can read the wrong pages when importing linear system-memory
+    // buffers. Keep those on the CPU path and import only validated tiled frames.
     class display_hermes_ram_t: public display_t {
     public:
       display_hermes_ram_t(mem_type_e mem_type):
@@ -2974,27 +2970,17 @@ namespace platf {
         }
       }
 
-      int init(const std::string &display_name, const ::video::config_t &config, display_refusal_t *refusal) {
+      int init(const std::string &display_name, const ::video::config_t &config, hermes_source_t &source, display_refusal_t *refusal) {
         probe_only = config.encoder_probe;
         if (!refusal || !refusal->lasting()) {
           BOOST_LOG(info) << "Hermes-KMS CPU-copy capture path selected for ["sv << display_name << ']';
         }
 
-        hermes_fd = VDISPLAY::hermesKmsOpenCapture(display_name);
-        if (hermes_fd < 0) {
-          return -1;
-        }
-
-        int w = 0;
-        int h = 0;
-        if (!wait_hermes_capture_size(hermes_fd, w, h, refresh_hz)) {
-          return -1;
-        }
-
-        if (!VDISPLAY::hermesKmsCaptureColor(hermes_fd, source_color, source_fourcc)) {
-          BOOST_LOG(error) << "Hermes-KMS: cannot acquire initial colour state: " << strerror(errno);
-          return -1;
-        }
+        hermes_fd = std::exchange(source.fd.el, -1);
+        const auto w = source.w, h = source.h;
+        refresh_hz = source.refresh_hz;
+        source_color = source.color;
+        source_fourcc = source.fourcc;
         // NVENC's converter and PyroWave's on the GPU turn PQ into SDR for such a client.
         if (source_color.pq() && !config.accepts_hdr() && !config.encoder_probe && mem_type != mem_type_e::cuda && mem_type != mem_type_e::system) {
           return refuse_display(refusal, "Hermes-KMS output is HDR but the client requested SDR. Disable HDR on this KDE output or enable HDR in the client.");
@@ -3154,7 +3140,8 @@ namespace platf {
         // description; a compositor that switches either needs a new one.
         // The display's immutable colour snapshot also supplies its HDR SEI.
         if (frame.width != img_width || frame.height != img_height ||
-            frame.fourcc != source_fourcc || !(frame.color == source_color)) {
+            frame.fourcc != source_fourcc || !(frame.color == source_color) ||
+            (mem_type == mem_type_e::cuda && nvenc_tiled_frame(frame))) {
           if (frame.fourcc != source_fourcc) {
             BOOST_LOG(info) << "Hermes-KMS CPU capture: scanout format changed from "sv
                             << hermes_fourcc_name(source_fourcc) << " to "sv << hermes_fourcc_name(frame.fourcc);
@@ -3383,19 +3370,47 @@ namespace platf {
       // measured on hardware that does not need it.
       const char *force_cpu_copy = std::getenv("HERMES_KMS_FORCE_CPU_COPY");
       const bool forced_cpu_copy = force_cpu_copy && !std::strcmp(force_cpu_copy, "1");
-      const auto route = VDISPLAY::hermes_kms::capture_route(hwdevice_type, config.videoFormat == ::video::PYROWAVE_VIDEO_FORMAT, forced_cpu_copy);
+      const bool pyrowave = config.videoFormat == ::video::PYROWAVE_VIDEO_FORMAT;
+      auto route = VDISPLAY::hermes_kms::capture_route(hwdevice_type, pyrowave, forced_cpu_copy);
       if (route == capture_route_e::refused) {
         BOOST_LOG(error) << "Hermes-KMS capture requires Vulkan Video, VA-API or NVENC; "sv
                          << "the selected encoder is not supported."sv;
         return nullptr;
       }
 
+      kms::hermes_source_t source;
+      source.fd.el = VDISPLAY::hermesKmsOpenCapture(display_name);
+      if (source.fd.el < 0 || !kms::wait_hermes_capture_size(source.fd.el, source.w, source.h, source.refresh_hz)) {
+        return nullptr;
+      }
+
+      if (hwdevice_type == mem_type_e::cuda) {
+        // Get layout and color atomically on this session. No origin bits
+        // or reserved fields are needed. Do not read any pixels here.
+        VDISPLAY::HermesKmsFrame initial;
+        if (!VDISPLAY::hermesKmsAcquireFrame(source.fd.el, 0, 0, initial, VDISPLAY::hermesKmsReportsFrameColor(source.fd.el))) {
+          BOOST_LOG(error) << "Hermes-KMS: cannot acquire initial NVENC frame: " << strerror(errno);
+          return nullptr;
+        }
+        source.color = initial.color;
+        source.fourcc = initial.fourcc;
+        source.tiled_cuda = kms::nvenc_tiled_frame(initial);
+        initial.close();
+        route = VDISPLAY::hermes_kms::capture_route(hwdevice_type, pyrowave, forced_cpu_copy, source.tiled_cuda);
+        if (route == capture_route_e::refused) {
+          BOOST_LOG(error) << "Hermes-KMS: forced CPU copy cannot read a tiled NVIDIA scanout."sv;
+          return nullptr;
+        }
+      } else if (!VDISPLAY::hermesKmsCaptureColor(source.fd.el, source.color, source.fourcc)) {
+        BOOST_LOG(error) << "Hermes-KMS: cannot acquire initial colour state: " << strerror(errno);
+        return nullptr;
+      }
       if (forced_cpu_copy && hwdevice_type == mem_type_e::vaapi) {
         BOOST_LOG(warning) << "HERMES_KMS_FORCE_CPU_COPY=1: using the CPU-copy capture path instead of zero-copy."sv;
       }
       if (route == capture_route_e::cpu_copy) {
         auto disp = std::make_shared<kms::display_hermes_ram_t>(hwdevice_type);
-        if (!disp->init(display_name, config, refusal)) {
+        if (!disp->init(display_name, config, source, refusal)) {
           return disp;
         }
         if (!refusal || !refusal->refused()) {
@@ -3405,7 +3420,7 @@ namespace platf {
       }
 
       auto disp = std::make_shared<kms::display_hermes_vram_t>(hwdevice_type);
-      if (!disp->init(display_name, config, refusal)) {
+      if (!disp->init(display_name, config, source, refusal)) {
         return disp;
       }
       if (!refusal || !refusal->refused()) {

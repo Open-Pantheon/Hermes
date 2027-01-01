@@ -41,6 +41,7 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   the details to include.
 
 ### Fixed
+- NVENC now imports supported NVIDIA tiled SDR frames from Hermes-KMS directly to avoid scrambled video from a linear CPU read.
 - On Hyprland, a config reload (for example one that disables a
   physical monitor) no longer resets streaming virtual outputs to
   1080p. Hermes notices the output was reset and restores the mode the
