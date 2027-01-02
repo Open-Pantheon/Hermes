@@ -3171,9 +3171,14 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
 #ifdef HERMES_BUILD_WEBTRANSPORT
+      const auto offer = launch_session.media_offer;
+      session->media_offer = offer;
       // The running app keeps the launch that started it. Only the stream may
-      // hold the offer, or its WebTransport session outlives the stream.
-      session->media_offer = std::move(launch_session.media_offer);
+      // hold Hestia's offer, or its WebTransport session outlives the stream.
+      // A browser can stay connected until the app ends.
+      if (offer && offer->browser_certificate_sha256().empty()) {
+        launch_session.media_offer.reset();
+      }
       session->paired_client = launch_session.paired_client;
 #endif
       session->gamepad_state = launch_session.gamepad_state;
