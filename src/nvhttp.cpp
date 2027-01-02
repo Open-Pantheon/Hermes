@@ -1892,14 +1892,14 @@ namespace nvhttp {
     }
   }
 
-  static void write_webtransport_media_offer(pt::ptree &tree, const rtsp_stream::launch_session_t &session) {
-    if (const auto &offer = session.media_offer) {
+  static void write_webtransport_media_offer(pt::ptree &tree, const std::shared_ptr<webtransport::media_offer_t> &offer, int fps) {
+    if (offer) {
       if (offer->browser_certificate_sha256().empty()) {
         tree.put("root.hestiaWebTransportPort", offer->port());
         tree.put("root.hestiaWebTransportTicket", offer->ticket());
         // Hestia may pause the GameStream copy. It has to know how far apart
         // pictures can be, or a still screen looks like a dead route.
-        tree.put("root.hestiaWebTransportPause", std::chrono::ceil<std::chrono::milliseconds>(video::longest_frame_gap(session.fps)).count());
+        tree.put("root.hestiaWebTransportPause", std::chrono::ceil<std::chrono::milliseconds>(video::longest_frame_gap(fps)).count());
       } else {
         tree.put("root.hestiaBrowserWebTransportPort", offer->port());
         tree.put("root.hestiaBrowserWebTransportTicket", offer->ticket());
@@ -2437,6 +2437,8 @@ namespace nvhttp {
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
     prepare_webtransport_media(*launch_session, args, request);
+    // The stream takes the offer as soon as RTSP can see the launch.
+    const auto media_offer = launch_session->media_offer;
 #endif
     if (!rtsp_stream::launch_session_raise(launch_session)) {
       tree.put("root.<xmlattr>.status_code", 503);
@@ -2448,7 +2450,7 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
 #ifdef HERMES_BUILD_WEBTRANSPORT
-    write_webtransport_media_offer(tree, *launch_session);
+    write_webtransport_media_offer(tree, media_offer, launch_session->fps);
 #endif
     tree.put(
       "root.sessionUrl0",
@@ -2693,6 +2695,8 @@ namespace nvhttp {
 
 #ifdef HERMES_BUILD_WEBTRANSPORT
     prepare_webtransport_media(*launch_session, args, request);
+    // The stream takes the offer as soon as RTSP can see the launch.
+    const auto media_offer = launch_session->media_offer;
 #endif
     if (!rtsp_stream::launch_session_raise(launch_session)) {
       tree.put("root.resume", 0);
@@ -2704,7 +2708,7 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put("root.ServerCodecModeSupport", server_codec_mode_flags());
 #ifdef HERMES_BUILD_WEBTRANSPORT
-    write_webtransport_media_offer(tree, *launch_session);
+    write_webtransport_media_offer(tree, media_offer, launch_session->fps);
 #endif
     tree.put(
       "root.sessionUrl0",
