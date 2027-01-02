@@ -3171,7 +3171,9 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
 #ifdef HERMES_BUILD_WEBTRANSPORT
-      session->media_offer = launch_session.media_offer;
+      // The running app keeps the launch that started it. Only the stream may
+      // hold the offer, or its WebTransport session outlives the stream.
+      session->media_offer = std::move(launch_session.media_offer);
       session->paired_client = launch_session.paired_client;
 #endif
       session->gamepad_state = launch_session.gamepad_state;
