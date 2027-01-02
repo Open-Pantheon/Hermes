@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <src/platform/linux/hermes_kms_capture.h>
+#include <src/platform/linux/hermes_nvenc_layout.h>
 #include <src/platform/linux/virtual_display.h>
 
 namespace {
@@ -17,6 +18,35 @@ namespace {
     EXPECT_EQ(capture_route(mem_type_e::cuda, false, false, true), capture_route_e::zero_copy);
     EXPECT_EQ(capture_route(mem_type_e::cuda, false, true, true), capture_route_e::refused);
     EXPECT_EQ(capture_route(mem_type_e::cuda, false, false, false), capture_route_e::cpu_copy);
+  }
+
+  TEST(HermesNvenc, TiledLayoutAcceptsNonLinearRgbAndTenBitSdr) {
+    using platf::kms::nvenc_tiled_layout;
+    constexpr std::uint64_t tiled_a = 0x0300000000606010ULL;
+    constexpr std::uint64_t tiled_b = 0x0300000000606014ULL;
+
+    for (const std::uint32_t fourcc : {
+           DRM_FORMAT_XRGB8888,
+           DRM_FORMAT_ARGB8888,
+           DRM_FORMAT_XBGR8888,
+           DRM_FORMAT_ABGR8888,
+           DRM_FORMAT_XRGB2101010,
+           DRM_FORMAT_ARGB2101010,
+           DRM_FORMAT_XBGR2101010,
+           DRM_FORMAT_ABGR2101010,
+         }) {
+      EXPECT_TRUE(nvenc_tiled_layout(fourcc, tiled_a, 1, 0, 7680, 1920, false)) << fourcc;
+      EXPECT_TRUE(nvenc_tiled_layout(fourcc, tiled_b, 1, 0, 7680, 1920, false)) << fourcc;
+      EXPECT_FALSE(nvenc_tiled_layout(fourcc, DRM_FORMAT_MOD_LINEAR, 1, 0, 7680, 1920, false)) << fourcc;
+      EXPECT_FALSE(nvenc_tiled_layout(fourcc, DRM_FORMAT_MOD_INVALID, 1, 0, 7680, 1920, false)) << fourcc;
+      EXPECT_FALSE(nvenc_tiled_layout(fourcc, tiled_a, 1, 0, 7680, 1920, true)) << fourcc;
+    }
+
+    EXPECT_FALSE(nvenc_tiled_layout(DRM_FORMAT_NV12, tiled_a, 1, 0, 7680, 1920, false));
+    EXPECT_FALSE(nvenc_tiled_layout(DRM_FORMAT_ARGB8888, tiled_a, 2, 0, 7680, 1920, false));
+    EXPECT_FALSE(nvenc_tiled_layout(DRM_FORMAT_ARGB8888, tiled_a, 1, 4096, 7680, 1920, false));
+    EXPECT_FALSE(nvenc_tiled_layout(DRM_FORMAT_ARGB8888, tiled_a, 1, 0, 7676, 1920, false));
+    EXPECT_FALSE(nvenc_tiled_layout(DRM_FORMAT_ARGB8888, tiled_a, 1, 0, 7680, 0, false));
   }
 
   status_t ready_scanout() {

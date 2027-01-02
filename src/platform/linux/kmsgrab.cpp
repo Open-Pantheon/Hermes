@@ -2934,7 +2934,7 @@ namespace platf {
     // Hermes-KMS capture through a CPU copy of the scanout DMA-BUF.
     //
     // NVIDIA EGL can read the wrong pages when importing linear system-memory
-    // buffers. Keep those on the CPU path and import only validated tiled frames.
+    // buffers. Keep those on the CPU path and import non-linear tiled frames directly.
     class display_hermes_ram_t: public display_t {
     public:
       display_hermes_ram_t(mem_type_e mem_type):

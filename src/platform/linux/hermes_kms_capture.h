@@ -25,7 +25,7 @@ namespace VDISPLAY::hermes_kms {
    * @brief How a Hermes-KMS display is captured.
    * @param memory Where the encoder wants its frames.
    * @param force_cpu_copy Copy for VA-API too, for tests.
-   * @param tiled_cuda The NVENC scanout has the validated NVIDIA tiled layout.
+   * @param tiled_cuda The NVENC scanout uses a supported non-linear tiled layout.
    * @details Linear NVENC frames need the copy: NVIDIA's EGL import of these system-memory
    * DMA-BUFs reads the wrong pages beyond the first ones (diagonal-stripe
    * corruption). PyroWave asks for system memory when the host encodes with
